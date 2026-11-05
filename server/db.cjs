@@ -1,39 +1,50 @@
+// Database service. SQLite is the only store; the legacy JSON file is read once by the migration and
+// never written. There is deliberately no fallback to JSON: if SQLite cannot be opened, the app stops
+// taking writes and reports why (see BlockedError), because two stores would silently diverge.
+
 const path = require('path');
 const fs = require('fs');
 const supabaseSync = require('./supabaseSync.cjs');
+const barcodeIds = require('./barcodeIds.cjs');
+const migration = require('./migration.cjs');
+const search = require('./searchIndex.cjs');
+const { SCHEMA_SQL, SCHEMA_VERSION, ENTITIES, encodeRecord, decodeRow, insertSql, updateSql } = require('./sqliteSchema.cjs');
 
 const isElectron = Boolean(process.versions.electron);
-let Database = null;
-let sqliteAvailable = false;
+const DAILY_BACKUPS_KEPT = 7;
+const DEFAULT_PRODUCT_PAGE = 100;
+const DEFAULT_PIECE_PAGE = 100;
+const DEFAULT_SALES_PAGE = 50;
+const MAX_PAGE = 1000;
 
-if (!isElectron) {
-  try {
-    Database = require('better-sqlite3');
-    // Test if Database can be instantiated without crashing
-    const testDb = new Database(':memory:');
-    testDb.close();
-    sqliteAvailable = true;
-  } catch (e) {
-    sqliteAvailable = false;
-    console.warn('SQLite not available or incompatible ABI, falling back to JSON engine:', e.message);
+class BlockedError extends Error {
+  constructor(message, recovery) {
+    super(message);
+    this.name = 'BlockedError';
+    this.blocked = true;
+    this.recovery = recovery;
+  }
+}
+
+class InsufficientStockError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InsufficientStockError';
+    this.statusCode = 409;
   }
 }
 
 function getResolvedDataDir() {
   if (process.env.USER_DATA_PATH) {
     try {
-      if (!fs.existsSync(process.env.USER_DATA_PATH)) {
-        fs.mkdirSync(process.env.USER_DATA_PATH, { recursive: true });
-      }
+      fs.mkdirSync(process.env.USER_DATA_PATH, { recursive: true });
       return process.env.USER_DATA_PATH;
     } catch (e) {}
   }
   if (process.env.APPDATA) {
     const p = path.join(process.env.APPDATA, 'maulana-shoes-inventory-pos');
     try {
-      if (!fs.existsSync(p)) {
-        fs.mkdirSync(p, { recursive: true });
-      }
+      fs.mkdirSync(p, { recursive: true });
       return p;
     } catch (e) {}
   }
@@ -41,1073 +52,1165 @@ function getResolvedDataDir() {
 }
 
 const userDataDir = getResolvedDataDir();
-if (!fs.existsSync(userDataDir)) {
-  try {
-    fs.mkdirSync(userDataDir, { recursive: true });
-  } catch (e) {}
-}
+const STORE_PATH = path.join(userDataDir, migration.STORE_FILE);
+const JSON_ORIGINAL_PATH = path.join(userDataDir, migration.LEGACY_JSON_FILE);
+const BACKUP_DIR = path.join(userDataDir, migration.BACKUP_DIR);
 
-const DB_PATH = path.join(userDataDir, 'maulana_pos.sqlite');
-const JSON_BACKUP_PATH = path.join(userDataDir, 'maulana_pos_data.json');
-
-// Bundled master template fallback (for INITIAL SEED ONLY when user data does not exist)
+// The first-run template shipped with the app. Used only when this PC has no data at all.
 function getBundledDataPath() {
   const candidates = [
-    path.join(process.resourcesPath || '', 'maulana_pos_data.json'),
-    path.join(__dirname, '..', 'maulana_pos_data.json'),
-    path.join(__dirname, 'maulana_pos_data.json'),
-    path.join(process.cwd(), 'maulana_pos_data.json')
+    path.join(process.resourcesPath || '', migration.LEGACY_JSON_FILE),
+    path.join(__dirname, '..', migration.LEGACY_JSON_FILE)
   ];
-  for (const c of candidates) {
+  return candidates.find(c => {
     try {
-      if (c && c !== JSON_BACKUP_PATH && fs.existsSync(c)) return c;
-    } catch (e) {}
-  }
-  return null;
-}
-
-// -------------------------------------------------------------
-// Pure JSON Persistence Engine (100% stable in Electron & Node)
-// -------------------------------------------------------------
-let jsonStore = null;
-
-function loadJsonStore(forceReload = false) {
-  if (jsonStore && !forceReload) return jsonStore;
-  if (fs.existsSync(JSON_BACKUP_PATH)) {
-    try {
-      jsonStore = JSON.parse(fs.readFileSync(JSON_BACKUP_PATH, 'utf8'));
-      if (jsonStore && typeof jsonStore === 'object') return jsonStore;
+      return c !== JSON_ORIGINAL_PATH && fs.existsSync(c);
     } catch (e) {
-      console.warn('Error reading user JSON file:', e.message);
+      return false;
     }
-  }
-  // Initial seed happens ONLY when the user-data JSON file does not exist.
-  // Never re-seed or restore bundled default data over existing user data.
-  if (!jsonStore && !fs.existsSync(JSON_BACKUP_PATH)) {
-    const bundled = getBundledDataPath();
-    if (bundled && bundled !== JSON_BACKUP_PATH && fs.existsSync(bundled)) {
-      try {
-        jsonStore = JSON.parse(fs.readFileSync(bundled, 'utf8'));
-        const dir = path.dirname(JSON_BACKUP_PATH);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(JSON_BACKUP_PATH, JSON.stringify(jsonStore, null, 2), 'utf8');
-      } catch (e) {}
-    }
-  }
-  if (!jsonStore) {
-    jsonStore = {
-      settings: {},
-      products: [],
-      variants: [],
-      boxes: [],
-      box_items: [],
-      inventory_items: [],
-      sales: [],
-      activities: []
-    };
-  }
-  return jsonStore;
+  }) || null;
 }
 
-function saveJsonStore() {
-  if (!jsonStore) return;
-  try {
-    const dir = path.dirname(JSON_BACKUP_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(JSON_BACKUP_PATH, JSON.stringify(jsonStore, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Failed to write JSON backup to disk:', err.message);
+// Electron and plain Node need different builds of the native addon, because their ABIs differ. The
+// Electron build is fetched by scripts/fetch_electron_sqlite.cjs and shipped outside the asar.
+function driverOptions() {
+  if (!isElectron) return {};
+  const candidates = [
+    path.join(process.resourcesPath || '', 'native', 'better_sqlite3.node'),
+    path.join(__dirname, '..', 'native', 'better_sqlite3.node')
+  ];
+  const nativeBinding = candidates.find(c => fs.existsSync(c));
+  if (!nativeBinding) {
+    throw new Error('The SQLite engine for this version of the app is missing (native/better_sqlite3.node).');
   }
+  return { nativeBinding };
 }
 
 let dbInstance = null;
+let blockedError = null;
+let lastMigrationReport = null;
+let statements = new Map();
+let indexCache = null;
+
+// Test hook, forwarded to the migration
+let migrationOptions = {};
+function setMigrationOptionsForTest(options) {
+  migrationOptions = options || {};
+}
+
+function openDatabaseFile(file, options) {
+  const Database = require('better-sqlite3');
+  return new Database(file, { ...driverOptions(), ...options });
+}
 
 function getDb() {
-  if (!sqliteAvailable) {
-    return null;
-  }
-  if (!dbInstance) {
-    try {
-      dbInstance = new Database(DB_PATH);
-      dbInstance.pragma('journal_mode = WAL');
-      initSchema(dbInstance);
-      setTimeout(() => {
-        try {
-          const fullData = getBootstrapData().data;
-          supabaseSync.syncFullState(fullData);
-        } catch (e) {
-          console.warn('Initial Supabase sync error:', e.message);
-        }
-      }, 2000);
-    } catch (e) {
-      console.warn('Failed to open SQLite database, falling back to JSON engine:', e.message);
-      sqliteAvailable = false;
-      dbInstance = null;
-    }
-  }
-  return dbInstance;
-}
-
-function initSchema(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS products (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      sku TEXT NOT NULL,
-      brand TEXT NOT NULL,
-      category TEXT NOT NULL,
-      cost REAL NOT NULL DEFAULT 0,
-      price REAL NOT NULL DEFAULT 0,
-      mrp REAL NOT NULL DEFAULT 0,
-      low_stock_threshold INTEGER NOT NULL DEFAULT 5,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS product_variants (
-      id TEXT PRIMARY KEY,
-      product_id TEXT NOT NULL,
-      size TEXT NOT NULL,
-      color TEXT NOT NULL,
-      variant_code TEXT NOT NULL,
-      FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS boxes (
-      id TEXT PRIMARY KEY,
-      box_number TEXT NOT NULL,
-      barcode TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS box_items (
-      id TEXT PRIMARY KEY,
-      box_id TEXT NOT NULL,
-      variant_id TEXT NOT NULL,
-      quantity INTEGER NOT NULL DEFAULT 0,
-      FOREIGN KEY (box_id) REFERENCES boxes(id) ON DELETE CASCADE,
-      FOREIGN KEY (variant_id) REFERENCES product_variants(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS inventory_pieces (
-      id TEXT PRIMARY KEY,
-      variant_id TEXT NOT NULL,
-      product_id TEXT NOT NULL,
-      piece_code TEXT NOT NULL,
-      barcode TEXT NOT NULL,
-      box_id TEXT,
-      status TEXT NOT NULL DEFAULT 'In Stock',
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (variant_id) REFERENCES product_variants(id) ON DELETE CASCADE,
-      FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS sales (
-      id TEXT PRIMARY KEY,
-      bill_number TEXT NOT NULL UNIQUE,
-      date TEXT NOT NULL,
-      subtotal REAL NOT NULL DEFAULT 0,
-      item_discount REAL NOT NULL DEFAULT 0,
-      overall_discount REAL NOT NULL DEFAULT 0,
-      tax_amount REAL NOT NULL DEFAULT 0,
-      grand_total REAL NOT NULL DEFAULT 0,
-      payment_method TEXT NOT NULL,
-      amount_received REAL NOT NULL DEFAULT 0,
-      change_amount REAL NOT NULL DEFAULT 0,
-      cashier_notes TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS sale_items (
-      id TEXT PRIMARY KEY,
-      sale_id TEXT NOT NULL,
-      variant_id TEXT,
-      piece_id TEXT,
-      piece_code TEXT,
-      product_name_snapshot TEXT NOT NULL,
-      size_snapshot TEXT,
-      colour_snapshot TEXT,
-      box_number_snapshot TEXT,
-      mrp_snapshot REAL NOT NULL DEFAULT 0,
-      price_at_sale REAL NOT NULL,
-      quantity INTEGER NOT NULL DEFAULT 1,
-      discount REAL NOT NULL DEFAULT 0,
-      amount REAL NOT NULL,
-      FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS activities (
-      id TEXT PRIMARY KEY,
-      type TEXT NOT NULL,
-      title TEXT NOT NULL,
-      size TEXT,
-      qty_change TEXT,
-      time TEXT NOT NULL,
-      details TEXT
-    );
-  `);
-
+  if (dbInstance) return dbInstance;
+  if (blockedError) throw blockedError;
   try {
-    db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_pieces_code ON inventory_pieces(piece_code);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_pieces_barcode ON inventory_pieces(barcode);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_boxes_barcode ON boxes(barcode);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_product_variants_code ON product_variants(variant_code);
-    `);
-  } catch (e) {}
-
-  try {
-    db.exec(`ALTER TABLE sale_items ADD COLUMN is_return INTEGER DEFAULT 0`);
-  } catch (e) {}
-
-  seedInitialData(db);
-}
-
-function seedInitialData(db) {
-  // Check settings
-  const checkSetting = db.prepare('SELECT value FROM settings WHERE key = ?').get('store_settings');
-  if (!checkSetting) {
-    const defaultSettings = {
-      storeName: 'Maulana Shoes',
-      storeAddress: 'Begumpeth, Solapur, Maharashtra, India',
-      phone: '+91 98903 24362',
-      whatsapp: '+91 7588888578',
-      receiptFooter: 'Thank you for shopping with us! Visit again.',
-      warrantyTerms: '1. Exchange within 7 days only.\n2. No exchange without bill and Tag with barcode.\n3. No guarantee of color and quality.',
-      enableTax: false,
-      taxPercent: 5,
-      defaultLowStock: 5,
-      receiptWidth: '80mm',
-      gstNumber: '',
-      thermalPrinterName: 'TSC TL240',
-      receiptPrinterName: 'RETSOL RTP82',
-      barcodePrintMode: 'thermal'
-    };
-    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(defaultSettings));
-  } else {
-    // If settings has old RETSOL RTP-82UE or lacks receiptPrinterName, migrate to RETSOL RTP82
-    try {
-      const parsed = JSON.parse(checkSetting.value);
-      if (parsed && (parsed.receiptPrinterName === 'RETSOL RTP-82UE' || !parsed.receiptPrinterName)) {
-        parsed.receiptPrinterName = 'RETSOL RTP82';
-        db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(JSON.stringify(parsed), 'store_settings');
-      }
-    } catch (e) {}
-  }
-
-  // Check products - ONLY seed demo products in dev mode when SEED_DEMO=true is set
-  if (process.env.NODE_ENV !== 'production' && process.env.SEED_DEMO === 'true') {
-    const countProd = db.prepare('SELECT count(*) as count FROM products').get();
-    if (countProd.count === 0) {
-    const now = new Date().toISOString();
-
-    const insertProd = db.prepare(`
-      INSERT INTO products (id, name, sku, brand, category, cost, price, mrp, low_stock_threshold, created_at)
-      VALUES (@id, @name, @sku, @brand, @category, @cost, @price, @mrp, @low_stock_threshold, @created_at)
-    `);
-
-    const insertVar = db.prepare(`
-      INSERT INTO product_variants (id, product_id, size, color, variant_code)
-      VALUES (@id, @product_id, @size, @color, @variant_code)
-    `);
-
-    const insertBox = db.prepare(`
-      INSERT INTO boxes (id, box_number, barcode, created_at)
-      VALUES (@id, @box_number, @barcode, @created_at)
-    `);
-
-    const insertBoxItem = db.prepare(`
-      INSERT INTO box_items (id, box_id, variant_id, quantity)
-      VALUES (@id, @box_id, @variant_id, @quantity)
-    `);
-
-    const insertPiece = db.prepare(`
-      INSERT INTO inventory_pieces (id, variant_id, product_id, piece_code, barcode, box_id, status, created_at)
-      VALUES (@id, @variant_id, @product_id, @piece_code, @barcode, @box_id, @status, @created_at)
-    `);
-
-    const insertAct = db.prepare(`
-      INSERT INTO activities (id, type, title, size, qty_change, time, details)
-      VALUES (@id, @type, @title, @size, @qty_change, @time, @details)
-    `);
-
-    const seedTx = db.transaction(() => {
-      // Product 1
-      insertProd.run({
-        id: 'PROD-001',
-        name: 'Nike Air Max 270',
-        sku: 'NK-270-001',
-        brand: 'Nike',
-        category: 'Sports',
-        cost: 1200,
-        price: 2499,
-        mrp: 2999,
-        low_stock_threshold: 5,
-        created_at: now
-      });
-
-      // Product 2
-      insertProd.run({
-        id: 'PROD-002',
-        name: 'Campus Classic Runner',
-        sku: 'CAMP-CLS-02',
-        brand: 'Campus',
-        category: 'Sneakers',
-        cost: 700,
-        price: 1399,
-        mrp: 1699,
-        low_stock_threshold: 5,
-        created_at: now
-      });
-
-      // Variants
-      const v1 = { id: 'VAR-101', product_id: 'PROD-001', size: '9', color: 'Black', variant_code: 'NIASBLK9' };
-      const v2 = { id: 'VAR-102', product_id: 'PROD-001', size: '9', color: 'White', variant_code: 'NIASWT9' };
-      const v3 = { id: 'VAR-103', product_id: 'PROD-001', size: '9', color: 'Blue', variant_code: 'NIASBLU9' };
-      const v4 = { id: 'VAR-104', product_id: 'PROD-001', size: '9', color: 'Red', variant_code: 'NIASRED9' };
-      const v5 = { id: 'VAR-201', product_id: 'PROD-002', size: '8', color: 'Grey', variant_code: 'CAMSGRY8' };
-      const v6 = { id: 'VAR-202', product_id: 'PROD-002', size: '9', color: 'Grey', variant_code: 'CAMSGRY9' };
-
-      [v1, v2, v3, v4, v5, v6].forEach(v => insertVar.run(v));
-
-      // Boxes
-      const b1 = { id: 'BOX-001', box_number: 'BOX-001', barcode: 'BOX-8901001', created_at: now };
-      const b2 = { id: 'BOX-002', box_number: 'BOX-002', barcode: 'BOX-8901002', created_at: now };
-      [b1, b2].forEach(b => insertBox.run(b));
-
-      // Box items & Pieces
-      const biList = [
-        { id: 'BI-1', box_id: 'BOX-001', variant: v1, quantity: 4 },
-        { id: 'BI-2', box_id: 'BOX-001', variant: v2, quantity: 4 },
-        { id: 'BI-3', box_id: 'BOX-001', variant: v3, quantity: 4 },
-        { id: 'BI-4', box_id: 'BOX-001', variant: v4, quantity: 4 },
-        { id: 'BI-5', box_id: 'BOX-002', variant: v5, quantity: 5 },
-        { id: 'BI-6', box_id: 'BOX-002', variant: v6, quantity: 6 }
-      ];
-
-      biList.forEach(bi => {
-        insertBoxItem.run({
-          id: bi.id,
-          box_id: bi.box_id,
-          variant_id: bi.variant.id,
-          quantity: bi.quantity
-        });
-
-        for (let i = 1; i <= bi.quantity; i++) {
-          const seqStr = String(i).padStart(3, '0');
-          const pCode = `${bi.variant.variant_code}-${seqStr}`;
-          insertPiece.run({
-            id: `PIECE-${bi.variant.id}-${bi.box_id}-${i}`,
-            variant_id: bi.variant.id,
-            product_id: bi.variant.product_id,
-            piece_code: pCode,
-            barcode: pCode,
-            box_id: bi.box_id,
-            status: 'In Stock',
-            created_at: now
-          });
-        }
-      });
-
-      insertAct.run({
-        id: 'ACT-1',
-        type: 'add',
-        title: 'Nike Air Max 270',
-        size: '-',
-        qty_change: '+16 pairs',
-        time: now,
-        details: 'Initial inventory loaded for Begumpeth Solapur counter'
-      });
+    const result = migration.migrateIfNeeded({
+      dir: userDataDir,
+      openDatabase: openDatabaseFile,
+      bundledPath: getBundledDataPath(),
+      ...migrationOptions
     });
+    lastMigrationReport = result.report || null;
 
-    seedTx();
-  }
+    const db = openDatabaseFile(STORE_PATH);
+    db.pragma('journal_mode = WAL');
+    // A committed bill must survive a power cut, which is common at a shop counter. NORMAL would not.
+    db.pragma('synchronous = FULL');
+    db.pragma('foreign_keys = ON');
+    db.pragma('busy_timeout = 5000');
+    db.exec(SCHEMA_SQL);
+    upgradeDefaults(db);
+    barcodeIds.ensureBarcodeIds(db);
+    dbInstance = db;
+    scheduleDailyBackup();
+    return db;
+  } catch (err) {
+    blockedError = new BlockedError(err.message, err.recovery || 'Nothing has been changed. Restart the app; if this repeats, contact support with this message.');
+    console.error('Database unavailable:', err.message);
+    throw blockedError;
   }
 }
 
-function getBootstrapData() {
-  const db = getDb();
-  if (!db) {
-    const store = loadJsonStore(true);
-    if (!store.settings) store.settings = {};
-    return {
-      success: true,
-      data: {
-        settings: store.settings || {},
-        products: store.products || [],
-        variants: store.variants || [],
-        boxes: store.boxes || [],
-        box_items: store.box_items || [],
-        inventory_items: store.inventory_items || [],
-        sales: store.sales || [],
-        activities: store.activities || []
-      }
-    };
-  }
-
-  const settingsRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('store_settings');
-  let settings = settingsRow ? JSON.parse(settingsRow.value) : {};
-  if (!settings || Object.keys(settings).length === 0) {
-    try {
-      const diskStore = loadJsonStore(true);
-      if (diskStore && diskStore.settings && Object.keys(diskStore.settings).length > 0) {
-        settings = diskStore.settings;
-        db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(settings));
-      }
-    } catch (e) {}
-  }
+function upgradeDefaults(db) {
+  const settings = readSettings(db);
   if (!settings.receiptPrinterName || settings.receiptPrinterName === 'RETSOL RTP-82UE') {
     settings.receiptPrinterName = 'RETSOL RTP82';
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(settings));
   }
+}
 
-  const products = db.prepare('SELECT * FROM products ORDER BY created_at DESC').all();
-  const variants = db.prepare('SELECT * FROM product_variants').all();
-  const boxes = db.prepare('SELECT * FROM boxes ORDER BY box_number ASC').all();
-  const box_items = db.prepare('SELECT * FROM box_items').all();
-  const inventory_items = db.prepare('SELECT * FROM inventory_pieces ORDER BY created_at ASC').all();
-  const activities = db.prepare('SELECT * FROM activities ORDER BY time DESC LIMIT 200').all();
-  
-  // Sales with items
-  const sales = db.prepare('SELECT * FROM sales ORDER BY date DESC').all();
-  const saleItems = db.prepare('SELECT * FROM sale_items').all();
-  
-  const salesWithItems = sales.map(s => ({
-    ...s,
-    items: saleItems.filter(si => si.sale_id === s.id)
-  }));
+function closeDb() {
+  if (dbInstance) {
+    try {
+      dbInstance.pragma('wal_checkpoint(TRUNCATE)');
+    } catch (e) {}
+    statements = new Map();
+    indexCache = null;
+    dbInstance.close();
+    dbInstance = null;
+  }
+}
 
+function stmt(sql) {
+  const db = getDb();
+  let s = statements.get(sql);
+  if (!s) {
+    s = db.prepare(sql);
+    statements.set(sql, s);
+  }
+  return s;
+}
+
+function invalidateSearchIndex() {
+  indexCache = null;
+}
+
+function getIndex() {
+  if (!indexCache) indexCache = search.buildIndex(getDb());
+  return indexCache;
+}
+
+const ids = list => JSON.stringify([...new Set(list.filter(x => x !== null && x !== undefined))]);
+const IN_JSON = '(SELECT value FROM json_each(?))';
+
+function readSettings(db) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('store_settings');
+  return row ? JSON.parse(row.value) : {};
+}
+
+function getSettings() {
+  const db = getDb();
+  return { ...readSettings(db), barcodeIdNext: barcodeIds.getNextId(db) };
+}
+
+function decodeAll(entity, rows) {
+  return rows.map(r => decodeRow(entity, r));
+}
+
+// Inserts a record, or merges it over the existing one so fields the caller does not know about survive
+function upsert(entity, record) {
+  const def = ENTITIES[entity];
+  const existing = stmt(`SELECT * FROM ${def.table} WHERE id = ?`).get(record.id);
+  if (existing) {
+    stmt(updateSql(entity)).run(encodeRecord(entity, { ...decodeRow(entity, existing), ...record }));
+  } else {
+    stmt(insertSql(entity)).run(encodeRecord(entity, record));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------------------------
+
+function getFullState() {
+  return { ...migration.readFullState(getDb()), settings: getSettings() };
+}
+
+// Used by export only. Never sent to the renderer at startup.
+function getBootstrapData() {
+  return { success: true, data: getFullState() };
+}
+
+function getAppBootstrap() {
+  getDb();
   return {
     success: true,
     data: {
-      settings,
-      products,
-      variants,
-      boxes,
-      box_items,
-      inventory_items,
-      sales: salesWithItems,
-      activities
+      settings: getSettings(),
+      boxes: decodeAll('boxes', stmt(`SELECT * FROM boxes ORDER BY ${ENTITIES.boxes.order}`).all()),
+      categories: stmt('SELECT DISTINCT category FROM products WHERE category IS NOT NULL').all().map(r => r.category),
+      salesCount: stmt('SELECT COUNT(*) AS c FROM sales').get().c,
+      productCount: stmt('SELECT COUNT(*) AS c FROM products').get().c,
+      pieceCount: stmt('SELECT COUNT(*) AS c FROM inventory_pieces').get().c,
+      quarantined: stmt('SELECT COUNT(*) AS c FROM migration_quarantine').get().c,
+      migration: lastMigrationReport ? { migrated: true, totals: lastMigrationReport.imported_totals } : null
     }
   };
 }
 
-function autoBackupToJsonDisk() {
-  try {
-    const res = getBootstrapData();
-    if (res && res.data) {
-      if (!res.data.settings || Object.keys(res.data.settings).length === 0) {
-        if (fs.existsSync(JSON_BACKUP_PATH)) {
-          try {
-            const diskObj = JSON.parse(fs.readFileSync(JSON_BACKUP_PATH, 'utf8'));
-            if (diskObj && diskObj.settings && Object.keys(diskObj.settings).length > 0) {
-              res.data.settings = diskObj.settings;
-            }
-          } catch (e) {}
-        }
-      }
-      const dir = path.dirname(JSON_BACKUP_PATH);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(JSON_BACKUP_PATH, JSON.stringify(res.data, null, 2), 'utf-8');
-    }
-  } catch (err) {
-    console.warn('Could not auto-write JSON system backup:', err.message);
+function stockFor(productIds, variantIds) {
+  const products = {};
+  const variants = {};
+  productIds.forEach(id => { products[id] = 0; });
+  variantIds.forEach(id => { variants[id] = 0; });
+  if (productIds.length) {
+    for (const r of stmt(`SELECT product_id AS id, COUNT(*) AS c FROM inventory_pieces WHERE status = 'In Stock' AND product_id IN ${IN_JSON} GROUP BY product_id`).all(ids(productIds))) products[r.id] = r.c;
   }
+  if (variantIds.length) {
+    for (const r of stmt(`SELECT variant_id AS id, COUNT(*) AS c FROM inventory_pieces WHERE status = 'In Stock' AND variant_id IN ${IN_JSON} GROUP BY variant_id`).all(ids(variantIds))) variants[r.id] = r.c;
+  }
+  return { products, variants };
 }
 
-function getSystemStorageInfo() {
-  const sqliteExists = fs.existsSync(DB_PATH);
-  const jsonExists = fs.existsSync(JSON_BACKUP_PATH);
+function productsByIds(list) {
+  if (!list.length) return [];
+  const rows = stmt(`SELECT * FROM products WHERE id IN ${IN_JSON}`).all(ids(list));
+  const byId = new Map(rows.map(r => [r.id, decodeRow('products', r)]));
+  return [...new Set(list)].map(id => byId.get(id)).filter(Boolean);
+}
+
+function variantsOfProducts(productIds) {
+  if (!productIds.length) return [];
+  return decodeAll('variants', stmt(`SELECT * FROM product_variants WHERE product_id IN ${IN_JSON} ORDER BY seq`).all(ids(productIds)));
+}
+
+function variantsByIds(list) {
+  if (!list.length) return [];
+  return decodeAll('variants', stmt(`SELECT * FROM product_variants WHERE id IN ${IN_JSON} ORDER BY seq`).all(ids(list)));
+}
+
+function boxCountsFor(productIds) {
+  const out = {};
+  productIds.forEach(id => { out[id] = 0; });
+  if (productIds.length) {
+    for (const r of stmt(`SELECT product_id AS id, COUNT(DISTINCT box_id) AS c FROM inventory_pieces WHERE status = 'In Stock' AND box_id IS NOT NULL AND product_id IN ${IN_JSON} GROUP BY product_id`).all(ids(productIds))) out[r.id] = r.c;
+  }
+  return out;
+}
+
+function clampPage(limit, fallback) {
+  const n = Number(limit);
+  return Number.isInteger(n) && n > 0 ? Math.min(n, MAX_PAGE) : fallback;
+}
+
+function productPagePayload(list, total, offset, limit) {
+  const productIds = list.map(p => p.id);
+  const variants = variantsOfProducts(productIds);
   return {
     success: true,
-    sqlitePath: DB_PATH,
-    sqliteSize: sqliteExists ? fs.statSync(DB_PATH).size : 0,
-    jsonPath: JSON_BACKUP_PATH,
-    jsonSize: jsonExists ? fs.statSync(JSON_BACKUP_PATH).size : 0,
-    lastUpdated: new Date().toISOString()
+    data: {
+      products: list,
+      variants,
+      stock: stockFor(productIds, variants.map(v => v.id)),
+      boxCounts: boxCountsFor(productIds),
+      total,
+      offset,
+      limit
+    }
+  };
+}
+
+/** A page of products in display order. With q, searches every product in the database. */
+function queryProducts({ q = '', category = '', offset = 0, limit } = {}) {
+  const pageSize = clampPage(limit, DEFAULT_PRODUCT_PAGE);
+  const start = Math.max(0, Number(offset) || 0);
+  const rawQuery = String(q).trim();
+
+  if (!rawQuery) {
+    const where = category ? 'WHERE category = ?' : '';
+    const args = category ? [category] : [];
+    const total = stmt(`SELECT COUNT(*) AS c FROM products ${where}`).get(...args).c;
+    const rows = stmt(`SELECT * FROM products ${where} ORDER BY seq DESC LIMIT ? OFFSET ?`).all(...args, pageSize, start);
+    return productPagePayload(decodeAll('products', rows), total, start, pageSize);
+  }
+
+  const index = getIndex();
+  const pq = search.prepareQuery(rawQuery);
+  const base = category ? index.products.filter(p => p.category === category) : index.products;
+
+  // An exact SKU or name isolates that product, as it always has
+  let found = pq.norm ? base.filter(p => p.skuNorm === pq.norm || p.skuLower === pq.q || p.nameNorm === pq.norm || p.nameLower === pq.q) : [];
+  if (!found.length) {
+    const id = barcodeIds.normalizeBarcodeId(rawQuery);
+    const owner = id ? stmt('SELECT product_id FROM product_variants WHERE barcodeId = ?').get(id) : null;
+    if (owner) found = base.filter(p => p.id === owner.product_id);
+  }
+  if (!found.length && pq.norm) found = base.filter(p => search.matches(p.lower, p.norm, pq));
+
+  const pageIds = found.slice(start, start + pageSize).map(p => p.id);
+  return productPagePayload(productsByIds(pageIds), found.length, start, pageSize);
+}
+
+function getProductBundle(productId) {
+  const product = productsByIds([productId])[0];
+  if (!product) return { success: true, data: { products: [], variants: [], inventory_items: [], stock: { products: {}, variants: {} } } };
+  const variants = variantsOfProducts([productId]);
+  return {
+    success: true,
+    data: {
+      products: [product],
+      variants,
+      inventory_items: decodeAll('inventory_items', stmt(`SELECT * FROM inventory_pieces WHERE product_id = ? AND status = 'In Stock' ORDER BY seq`).all(productId)),
+      stock: stockFor([productId], variants.map(v => v.id)),
+      boxCounts: boxCountsFor([productId])
+    }
+  };
+}
+
+function piecesWithRelated(pieces) {
+  const productIds = [...new Set(pieces.map(p => p.product_id))];
+  const variantIds = [...new Set(pieces.map(p => p.variant_id))];
+  return {
+    inventory_items: pieces,
+    products: productsByIds(productIds),
+    variants: variantsByIds(variantIds),
+    stock: stockFor(productIds, variantIds)
+  };
+}
+
+function getPiecesByIds(pieceIds) {
+  const list = Array.isArray(pieceIds) ? pieceIds : [];
+  if (!list.length) return { success: true, data: piecesWithRelated([]) };
+  const rows = stmt(`SELECT * FROM inventory_pieces WHERE id IN ${IN_JSON} ORDER BY seq`).all(ids(list));
+  return { success: true, data: piecesWithRelated(decodeAll('inventory_items', rows)) };
+}
+
+function inventoryCounts() {
+  const row = stmt(`SELECT COUNT(*) AS total, COALESCE(SUM(status = 'In Stock'), 0) AS inStock, COALESCE(SUM(status = 'Sold'), 0) AS sold FROM inventory_pieces`).get();
+  const low = stmt(`
+    SELECT COUNT(*) AS c FROM product_variants v
+    WHERE (SELECT COUNT(*) FROM inventory_pieces p WHERE p.variant_id = v.id AND p.status = 'In Stock') <= 2
+  `).get().c;
+  return { total: row.total, inStock: row.inStock, sold: row.sold, lowVariants: low };
+}
+
+/**
+ * A page of inventory pieces. scope 'inventory' treats an exact SKU or variant code as an exact hit;
+ * scope 'labels' only an exact piece code, barcode or Barcode ID, matching those two screens.
+ * With idsOnly, returns every matching piece id (for "select all filtered").
+ */
+function queryPieces({ q = '', status = '', category = '', product_id = '', variant_code = '', size = '', box_id = '', scope = 'inventory', offset = 0, limit, idsOnly = false } = {}) {
+  const pageSize = clampPage(limit, DEFAULT_PIECE_PAGE);
+  const start = Math.max(0, Number(offset) || 0);
+  const rawQuery = String(q).trim();
+
+  const clauses = [];
+  const args = [];
+  if (status) { clauses.push('pi.status = ?'); args.push(status); }
+  if (product_id) { clauses.push('pi.product_id = ?'); args.push(product_id); }
+  if (box_id) { clauses.push('pi.box_id = ?'); args.push(box_id); }
+  if (category) { clauses.push('pr.category = ?'); args.push(category); }
+  if (variant_code) { clauses.push('v.variant_code = ?'); args.push(variant_code); }
+  if (size) { clauses.push('v.size = ?'); args.push(size); }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const from = `FROM inventory_pieces pi
+    LEFT JOIN products pr ON pr.id = pi.product_id
+    LEFT JOIN product_variants v ON v.id = pi.variant_id`;
+
+  let matchedIds = null;
+  let total;
+  if (rawQuery) {
+    const index = getIndex();
+    const pq = search.prepareQuery(rawQuery);
+    const qId = barcodeIds.normalizeBarcodeId(rawQuery);
+    const exact = [];
+    const fuzzy = [];
+    const iter = stmt(`SELECT pi.id, pi.piece_code, pi.barcode, pi.variant_id, pi.product_id, pi.box_id ${from} ${where} ORDER BY pi.seq`).iterate(...args);
+    for (const r of iter) {
+      const pc = r.piece_code || '';
+      const bc = r.barcode || '';
+      const pcNorm = search.normalizeSearchStr(pc);
+      const bcNorm = search.normalizeSearchStr(bc);
+      const v = index.variantById.get(r.variant_id);
+      const p = index.productById.get(r.product_id);
+
+      let isExact = pq.norm && (pcNorm === pq.norm || pc.trim().toLowerCase() === pq.q || bcNorm === pq.norm || bc.trim().toLowerCase() === pq.q);
+      if (!isExact && qId && v && v.barcodeId === qId) isExact = true;
+      if (!isExact && pq.norm && scope === 'inventory') {
+        const sku = (p && p.sku) || '';
+        const vc = (v && v.variant_code) || '';
+        isExact = search.normalizeSearchStr(sku) === pq.norm || sku.trim().toLowerCase() === pq.q || Boolean(v && v.codeNorm === pq.norm) || vc.trim().toLowerCase() === pq.q;
+      }
+      if (isExact) {
+        exact.push(r.id);
+      } else if (!exact.length && pq.norm) {
+        const b = index.boxText.get(r.box_id);
+        const lower = `${pc.toLowerCase()} ${bc.toLowerCase()} ${v ? v.lower : ''} ${b ? b.lower : ''}`;
+        const norm = `${pcNorm}${bcNorm}${v ? v.norm : ''}${b ? b.norm : ''}`;
+        if (search.matches(lower, norm, pq)) fuzzy.push(r.id);
+      }
+    }
+    matchedIds = exact.length ? exact : fuzzy;
+    total = matchedIds.length;
+    if (idsOnly) return { success: true, data: { ids: matchedIds, total } };
+  } else {
+    if (idsOnly) {
+      const all = stmt(`SELECT pi.id ${from} ${where} ORDER BY pi.seq`).all(...args).map(r => r.id);
+      return { success: true, data: { ids: all, total: all.length } };
+    }
+    total = stmt(`SELECT COUNT(*) AS c ${from} ${where}`).get(...args).c;
+  }
+
+  let rows;
+  if (matchedIds) {
+    const page = matchedIds.slice(start, start + pageSize);
+    rows = page.length ? stmt(`SELECT * FROM inventory_pieces WHERE id IN ${IN_JSON} ORDER BY seq`).all(ids(page)) : [];
+  } else {
+    rows = stmt(`SELECT pi.* ${from} ${where} ORDER BY pi.seq LIMIT ? OFFSET ?`).all(...args, pageSize, start);
+  }
+  return {
+    success: true,
+    data: {
+      ...piecesWithRelated(decodeAll('inventory_items', rows)),
+      total,
+      offset: start,
+      limit: pageSize,
+      counts: inventoryCounts()
+    }
+  };
+}
+
+function getLabelFilters() {
+  return {
+    success: true,
+    data: {
+      products: stmt('SELECT id, name FROM products ORDER BY seq DESC').all(),
+      variantCodes: stmt(`SELECT DISTINCT variant_code AS c FROM product_variants WHERE variant_code IS NOT NULL AND variant_code <> ''`).all().map(r => r.c).sort(),
+      sizes: stmt(`SELECT DISTINCT size AS s FROM product_variants WHERE size IS NOT NULL AND size <> ''`).all().map(r => r.s)
+    }
+  };
+}
+
+function getVariantCodes() {
+  return { success: true, data: stmt('SELECT id, variant_code FROM product_variants').all() };
+}
+
+// Existing codes and ids that a product save must not generate again
+function getUsedPieceCodes({ variantCodes = [], variantIds = [] } = {}) {
+  const codes = new Set();
+  const pieceIds = new Set();
+  const byPrefix = stmt('SELECT piece_code, barcode FROM inventory_pieces WHERE piece_code >= ? AND piece_code < ?');
+  for (const code of variantCodes) {
+    for (const r of byPrefix.all(`${code}-`, `${code}.`)) {
+      if (r.piece_code) codes.add(r.piece_code);
+      if (r.barcode) codes.add(r.barcode);
+    }
+  }
+  if (variantIds.length) {
+    for (const r of stmt(`SELECT id, piece_code, barcode FROM inventory_pieces WHERE variant_id IN ${IN_JSON}`).all(ids(variantIds))) {
+      pieceIds.add(r.id);
+      if (r.piece_code) codes.add(r.piece_code);
+      if (r.barcode) codes.add(r.barcode);
+    }
+  }
+  return { success: true, data: { codes: [...codes], pieceIds: [...pieceIds] } };
+}
+
+function getBoxesSummary() {
+  const counts = {};
+  for (const r of stmt(`SELECT box_id AS id, COUNT(*) AS c FROM inventory_pieces WHERE status = 'In Stock' AND box_id IS NOT NULL GROUP BY box_id`).all()) counts[r.id] = r.c;
+  return { success: true, data: { counts } };
+}
+
+function getBoxContents(boxId) {
+  const pieces = decodeAll('inventory_items', stmt(`SELECT * FROM inventory_pieces WHERE box_id = ? AND status = 'In Stock' ORDER BY seq`).all(boxId));
+  return { success: true, data: piecesWithRelated(pieces) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Resolves a scanned code to the small set of records the bill logic needs, in the established order:
+ * exact piece, compact Barcode ID, then the legacy lookups. Stops at the first tier that hits, so the
+ * renderer's lookup over this subset reaches the same answer it would over the whole store.
+ */
+function scanContext(rawCode) {
+  const code = String(rawCode || '').trim().toLowerCase();
+  const norm = code.replace(/[^a-z0-9]/gi, '');
+  const result = { code, products: [], variants: [], boxes: [], inventory_items: [], stock: { products: {}, variants: {} }, barcode: null };
+  if (!code) return { success: true, data: result };
+
+  const addPieces = (rows) => { result.inventory_items.push(...decodeAll('inventory_items', rows)); };
+  const withPiece = (row) => {
+    addPieces([row]);
+    const product = productsByIds([row.product_id])[0];
+    if (product) result.products.push(product);
+    result.variants.push(...variantsByIds([row.variant_id]));
+  };
+  const withProduct = (productId) => {
+    const product = productsByIds([productId])[0];
+    if (product) result.products.push(product);
+    result.variants.push(...variantsOfProducts([productId]));
+    addPieces(stmt('SELECT * FROM inventory_pieces WHERE product_id = ? ORDER BY seq').all(productId));
+  };
+  const withVariant = (variant) => {
+    result.variants.push(variant);
+    const product = productsByIds([variant.product_id])[0];
+    if (product) result.products.push(product);
+    addPieces(stmt('SELECT * FROM inventory_pieces WHERE variant_id = ? ORDER BY seq').all(variant.id));
+  };
+  const variantRow = id => decodeRow('variants', stmt('SELECT * FROM product_variants WHERE id = ?').get(id));
+  const finish = () => {
+    const boxIds = [...new Set(result.inventory_items.map(p => p.box_id).filter(Boolean))];
+    if (boxIds.length) {
+      result.boxes.push(...decodeAll('boxes', stmt(`SELECT * FROM boxes WHERE id IN ${IN_JSON}`).all(ids(boxIds))));
+    }
+    const dedupe = list => [...new Map(list.map(x => [x.id, x])).values()];
+    result.boxes = dedupe(result.boxes);
+    result.products = dedupe(result.products);
+    result.variants = dedupe(result.variants);
+    result.inventory_items = dedupe(result.inventory_items);
+    result.stock = stockFor(result.products.map(p => p.id), result.variants.map(v => v.id));
+    return { success: true, data: result };
+  };
+
+  // 1. Exact piece barcode or code, through the indexes. A printed piece barcode always wins.
+  const exactPiece = stmt('SELECT * FROM inventory_pieces WHERE piece_code = ? COLLATE NOCASE OR barcode = ? COLLATE NOCASE ORDER BY seq LIMIT 1').get(code, code);
+  if (exactPiece) {
+    withPiece(exactPiece);
+    return finish();
+  }
+
+  // 2. Compact Barcode ID, a direct index lookup
+  const barcodeId = barcodeIds.normalizeBarcodeId(code);
+  if (barcodeId) {
+    const idRow = stmt('SELECT * FROM product_variants WHERE barcodeId = ?').get(barcodeId);
+    const skuOwner = stmt('SELECT id FROM products WHERE sku = ? COLLATE NOCASE LIMIT 1').get(code);
+    const codeOwner = stmt('SELECT product_id FROM product_variants WHERE variant_code = ? COLLATE NOCASE LIMIT 1').get(code);
+    const legacyProductId = skuOwner ? skuOwner.id : (codeOwner ? codeOwner.product_id : null);
+    if (idRow) {
+      withVariant(decodeRow('variants', idRow));
+      result.barcode = { variantId: idRow.id, conflict: Boolean(legacyProductId && legacyProductId !== idRow.product_id) };
+      return finish();
+    }
+    // An issued ID with no variant belongs to a deleted product. Stop here: the partial-match lookups
+    // below could otherwise bill an unrelated item.
+    if (!legacyProductId && stmt('SELECT 1 FROM barcode_id_registry WHERE barcode_id = ?').get(barcodeId)) {
+      result.barcode = { retired: true, id: barcodeId };
+      return finish();
+    }
+  }
+
+  const index = getIndex();
+
+  // Normalized piece code (the scanner or the cashier dropped the punctuation)
+  if (norm) {
+    let hit = null;
+    for (const r of stmt('SELECT id, piece_code, barcode FROM inventory_pieces ORDER BY seq').iterate()) {
+      if (search.normalizeSearchStr(r.piece_code) === norm || search.normalizeSearchStr(r.barcode) === norm) {
+        hit = r.id;
+        break;
+      }
+    }
+    if (hit) {
+      withPiece(stmt('SELECT * FROM inventory_pieces WHERE id = ?').get(hit));
+      return finish();
+    }
+  }
+
+  // 3. Variant code
+  const variantHit = index.variantList.find(v => v.codeLower === code || (norm && v.codeNorm === norm));
+  if (variantHit) {
+    withVariant(variantRow(variantHit.id));
+    return finish();
+  }
+
+  // 4. Box barcode or number
+  for (const [boxId, b] of index.boxText) {
+    const barLower = String(b.barcode).toLowerCase();
+    const numLower = String(b.box_number).toLowerCase();
+    if (barLower === code || numLower === code || (norm && (search.normalizeSearchStr(b.barcode) === norm || search.normalizeSearchStr(b.box_number) === norm))) {
+      result.boxes.push(decodeRow('boxes', stmt('SELECT * FROM boxes WHERE id = ?').get(boxId)));
+      const pieces = stmt('SELECT * FROM inventory_pieces WHERE box_id = ? ORDER BY seq').all(boxId);
+      addPieces(pieces);
+      result.products.push(...productsByIds([...new Set(pieces.map(p => p.product_id))]));
+      result.variants.push(...variantsByIds([...new Set(pieces.map(p => p.variant_id))]));
+      return finish();
+    }
+  }
+
+  // 5. Product SKU or id
+  const productHit = index.products.find(x => x.sku.toLowerCase() === code || x.idLower === code || (norm && (x.skuNorm === norm || x.idNorm === norm)));
+  if (productHit) {
+    withProduct(productHit.id);
+    return finish();
+  }
+
+  // 6. SKU joined with a colour or variant code (e.g. NIK-232BLK)
+  const composite = index.variantList.find(v => {
+    const { skuNorm, colorNorm, codeNorm } = v;
+    return (skuNorm && colorNorm && norm === skuNorm + colorNorm) ||
+      (skuNorm && codeNorm && norm === skuNorm + codeNorm) ||
+      (skuNorm && norm.startsWith(skuNorm) && (norm.includes(colorNorm) || norm.includes(codeNorm)));
+  });
+  if (composite) {
+    withVariant(variantRow(composite.id));
+    return finish();
+  }
+
+  // 7. Partial matches. The first matching piece may turn out to be unavailable, so the first matching
+  // product is included as well.
+  const pq = search.prepareQuery(code);
+  let partial = null;
+  for (const r of stmt('SELECT id, piece_code, barcode FROM inventory_pieces ORDER BY seq').iterate()) {
+    const text = `${r.piece_code} ${r.barcode}`;
+    if (search.matches(text.toLowerCase(), search.normalizeSearchStr(text), pq)) {
+      partial = r.id;
+      break;
+    }
+  }
+  if (partial) withPiece(stmt('SELECT * FROM inventory_pieces WHERE id = ?').get(partial));
+  const productMatch = index.products.find(x => {
+    const text = `${x.sku} ${x.name} ${x.brand}`;
+    return search.matches(text.toLowerCase(), search.normalizeSearchStr(text), pq);
+  });
+  if (productMatch) withProduct(productMatch.id);
+  return finish();
+}
+
+// All pieces of one variant or product, for adding to the bill from the catalog
+function getPiecesFor({ variantId, productId }) {
+  let rows = [];
+  let product = null;
+  let variants = [];
+  if (variantId) {
+    variants = variantsByIds([variantId]);
+    rows = stmt('SELECT * FROM inventory_pieces WHERE variant_id = ? ORDER BY seq').all(variantId);
+    product = variants[0] ? productsByIds([variants[0].product_id])[0] : null;
+  } else if (productId) {
+    product = productsByIds([productId])[0];
+    variants = variantsOfProducts([productId]);
+    rows = stmt('SELECT * FROM inventory_pieces WHERE product_id = ? ORDER BY seq').all(productId);
+  }
+  const pieces = decodeAll('inventory_items', rows);
+  const boxIds = [...new Set(pieces.map(p => p.box_id).filter(Boolean))];
+  return {
+    success: true,
+    data: {
+      inventory_items: pieces,
+      variants,
+      products: product ? [product] : [],
+      boxes: boxIds.length ? decodeAll('boxes', stmt(`SELECT * FROM boxes WHERE id IN ${IN_JSON}`).all(ids(boxIds))) : [],
+      stock: stockFor(product ? [product.id] : [], variants.map(v => v.id))
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sales
+// ---------------------------------------------------------------------------------------------
+
+function dateRange(prefix) {
+  return [prefix, `${prefix}~`];
+}
+
+function salesSummaries(saleRows) {
+  if (!saleRows.length) return [];
+  const saleIds = saleRows.map(s => s.id);
+  const stats = new Map();
+  for (const r of stmt(`SELECT sale_id AS id, COUNT(*) AS c, MAX(CASE WHEN is_return THEN 1 WHEN amount < 0 THEN 1 ELSE 0 END) AS ex FROM sale_items WHERE sale_id IN ${IN_JSON} GROUP BY sale_id`).all(ids(saleIds))) {
+    stats.set(r.id, r);
+  }
+  return saleRows.map(row => {
+    const s = decodeRow('sales', row);
+    const st = stats.get(s.id);
+    return { ...s, item_count: st ? st.c : 0, has_exchange: Boolean(st && st.ex) };
+  });
+}
+
+/** One page of bills, newest first. total and turnover cover the whole filtered set. */
+function listSales({ q = '', date = '', preset = 'all', payment = '', page = 1, pageSize } = {}) {
+  const size = clampPage(pageSize, DEFAULT_SALES_PAGE);
+  const pageNo = Math.max(1, Number(page) || 1);
+  const rawQuery = String(q).trim();
+  const pq = search.prepareQuery(rawQuery);
+  const allBills = stmt('SELECT COUNT(*) AS c FROM sales').get().c;
+
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+
+  const clauses = [];
+  const args = [];
+  const addPrefix = (prefix) => {
+    const [from, to] = dateRange(prefix);
+    clauses.push('date >= ? AND date < ?');
+    args.push(from, to);
+  };
+  if (date) addPrefix(date);
+  if (!date && !rawQuery) {
+    if (preset === 'today') addPrefix(todayStr);
+    else if (preset === 'yesterday') addPrefix(new Date(now.getTime() - 86400000).toISOString().slice(0, 10));
+    else if (preset === 'week') { clauses.push('date >= ?'); args.push(new Date(now.getTime() - 7 * 86400000).toISOString()); }
+    else if (preset === 'month') addPrefix(todayStr.slice(0, 7));
+  }
+  if (payment) { clauses.push('payment_method = ?'); args.push(payment); }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+
+  let pageRows;
+  let total;
+  let turnover;
+
+  if (!rawQuery) {
+    const agg = stmt(`SELECT COUNT(*) AS c, COALESCE(SUM(grand_total), 0) AS t FROM sales ${where}`).get(...args);
+    total = agg.c;
+    turnover = agg.t;
+    pageRows = stmt(`SELECT * FROM sales ${where} ORDER BY seq DESC LIMIT ? OFFSET ?`).all(...args, size, (pageNo - 1) * size);
+  } else {
+    const rows = stmt(`SELECT id, bill_number, grand_total, payment_method, cashier_notes FROM sales ${where} ORDER BY seq DESC`).all(...args);
+
+    // An exact bill number isolates that bill
+    let matched = pq.norm ? rows.filter(s => search.normalizeSearchStr(s.bill_number) === pq.norm || String(s.bill_number || '').trim().toLowerCase() === pq.q) : [];
+
+    if (!matched.length) {
+      const index = getIndex();
+      let itemText = null;
+      const loadItemText = () => {
+        itemText = new Map();
+        for (const it of stmt('SELECT sale_id, variant_id, piece_code, product_name_snapshot, size_snapshot, colour_snapshot, extra_json FROM sale_items ORDER BY seq').iterate()) {
+          const v = index.variantById.get(it.variant_id);
+          const p = (v && index.productById.get(v.product_id)) || index.firstProductByName.get(it.product_name_snapshot) || {};
+          const extra = it.extra_json ? JSON.parse(it.extra_json) : {};
+          const text = `${it.product_name_snapshot || ''} ${extra.sku || p.sku || ''} ${it.piece_code || ''} ${v ? v.variant_code : ''} ${it.size_snapshot || ''} ${it.colour_snapshot || ''} ${p.brand || ''} ${p.category || ''}`;
+          itemText.set(it.sale_id, `${itemText.get(it.sale_id) || ''} ${text}`);
+        }
+      };
+      matched = rows.filter(s => {
+        const bn = s.bill_number || '';
+        if (pq.norm && search.normalizeSearchStr(bn).includes(pq.norm)) return true;
+        if (bn.toLowerCase().includes(pq.q)) return true;
+        if (!itemText) loadItemText();
+        const full = `${s.payment_method || ''} ${s.cashier_notes || ''} ${itemText.get(s.id) || ''}`;
+        return search.matches(full.toLowerCase(), search.normalizeSearchStr(full), pq);
+      });
+    }
+
+    total = matched.length;
+    turnover = matched.reduce((sum, s) => sum + Number(s.grand_total || 0), 0);
+    const slice = matched.slice((pageNo - 1) * size, pageNo * size);
+    const byId = new Map(slice.length ? stmt(`SELECT * FROM sales WHERE id IN ${IN_JSON}`).all(ids(slice.map(s => s.id))).map(r => [r.id, r]) : []);
+    pageRows = slice.map(s => byId.get(s.id));
+  }
+
+  return {
+    success: true,
+    data: {
+      bills: salesSummaries(pageRows),
+      total,
+      turnover,
+      page: pageNo,
+      pageSize: size,
+      pageCount: Math.max(1, Math.ceil(total / size)),
+      allBills
+    }
+  };
+}
+
+function getSale(saleId) {
+  const row = stmt('SELECT * FROM sales WHERE id = ?').get(saleId);
+  if (!row) return { success: true, data: { sale: null } };
+  const items = decodeAll('sale_items', stmt('SELECT * FROM sale_items WHERE sale_id = ? ORDER BY seq').all(saleId));
+  // The receipt prints each item's current SKU, matched by name
+  const names = [...new Set(items.map(it => it.product_name_snapshot).filter(Boolean))];
+  const receiptProducts = names.length
+    ? stmt(`SELECT id, name, sku FROM products WHERE lower(name) IN (SELECT lower(value) FROM json_each(?)) ORDER BY seq DESC`).all(JSON.stringify(names))
+    : [];
+  return { success: true, data: { sale: { ...decodeRow('sales', row), items }, products: receiptProducts } };
+}
+
+// Everything the Reports screen calculates from. Loaded when Reports is opened and released on leaving.
+function getReportDataset() {
+  const state = migration.readFullState(getDb());
+  const inStockByProduct = {};
+  const inStockByVariant = {};
+  state.inventory_items.forEach(pi => {
+    if (pi.status !== 'In Stock') return;
+    inStockByProduct[pi.product_id] = (inStockByProduct[pi.product_id] || 0) + 1;
+    inStockByVariant[pi.variant_id] = (inStockByVariant[pi.variant_id] || 0) + 1;
+  });
+  return {
+    success: true,
+    data: {
+      sales: state.sales,
+      products: state.products,
+      variants: state.variants,
+      stock: { products: inStockByProduct, variants: inStockByVariant }
+    }
+  };
+}
+
+/** The Dashboard's figures, calculated here over the complete data instead of in the renderer. */
+function getDashboard({ timeframe = 'today' } = {}) {
+  const settings = getSettings();
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  let where = '';
+  let args = [];
+  if (timeframe === 'today') {
+    where = 'WHERE date >= ? AND date < ?';
+    args = dateRange(todayStr);
+  } else if (timeframe === 'week') {
+    where = 'WHERE date >= ?';
+    args = [new Date(now.getTime() - 7 * 86400000).toISOString()];
+  } else if (timeframe === 'month') {
+    where = 'WHERE date >= ? AND date < ?';
+    args = dateRange(todayStr.slice(0, 7));
+  }
+
+  const productRows = stmt('SELECT id, name, category, cost, low_stock_threshold FROM products ORDER BY seq DESC').all();
+  const firstByLowerName = new Map();
+  const positionById = new Map();
+  productRows.forEach((p, i) => {
+    positionById.set(p.id, i);
+    const key = String(p.name || '').toLowerCase();
+    if (!firstByLowerName.has(key)) firstByLowerName.set(key, i);
+  });
+  const productForItem = (nameLower, productId) => {
+    const a = firstByLowerName.get(nameLower);
+    const b = productId === undefined || productId === null ? undefined : positionById.get(productId);
+    if (a === undefined && b === undefined) return null;
+    return productRows[Math.min(a === undefined ? Infinity : a, b === undefined ? Infinity : b)];
+  };
+
+  let revenue = 0;
+  let billCount = 0;
+  const payMap = { Cash: 0, UPI: 0, Card: 0, Other: 0 };
+  for (const s of stmt(`SELECT grand_total, payment_method, extra_json FROM sales ${where} ORDER BY seq DESC`).iterate(...args)) {
+    const extra = s.extra_json ? JSON.parse(s.extra_json) : {};
+    const total = Number((s.grand_total !== null ? s.grand_total : extra.grand_total) || 0);
+    const method = s.payment_method || extra.payment_method || 'Cash';
+    revenue += total;
+    billCount++;
+    payMap[method] = (payMap[method] || 0) + total;
+  }
+
+  let grossProfit = 0;
+  const itemWhere = where ? `WHERE si.sale_id IN (SELECT id FROM sales ${where})` : '';
+  for (const it of stmt(`SELECT si.product_name_snapshot AS name, si.quantity, si.amount, si.is_return, si.extra_json FROM sale_items si ${itemWhere}`).iterate(...args)) {
+    const extra = it.extra_json ? JSON.parse(it.extra_json) : {};
+    const product = productForItem(String(it.name || '').toLowerCase(), extra.product_id);
+    const cost = product ? Number(product.cost || 0) : 0;
+    const qty = it.quantity || 1;
+    const itemAmt = Number(it.amount || 0);
+    if (it.is_return || extra.is_return || itemAmt < 0) grossProfit -= (Math.abs(itemAmt) - (cost * qty));
+    else grossProfit += (itemAmt - (cost * qty));
+  }
+
+  const stockByProduct = new Map(stmt(`SELECT product_id AS id, COUNT(*) AS c FROM inventory_pieces WHERE status = 'In Stock' GROUP BY product_id`).all().map(r => [r.id, r.c]));
+  const isLow = (p) => (stockByProduct.get(p.id) || 0) <= Number(p.low_stock_threshold || settings.defaultLowStock || 5);
+  const lowProducts = productRows.filter(isLow);
+
+  const catCounts = {};
+  let totalItemsInStock = 0;
+  productRows.forEach(p => {
+    const count = stockByProduct.get(p.id) || 0;
+    catCounts[p.category] = (catCounts[p.category] || 0) + count;
+    totalItemsInStock += count;
+  });
+
+  const recentRows = stmt(`SELECT * FROM sales ${where} ORDER BY seq DESC LIMIT 5`).all(...args);
+  const lowProductIds = lowProducts.slice(0, 5).map(p => p.id);
+  const recentProductIds = productRows.slice(0, 5).map(p => p.id);
+  const shownIds = [...new Set([...lowProductIds, ...recentProductIds])];
+
+  return {
+    success: true,
+    data: {
+      productCount: productRows.length,
+      stockPairs: [...stockByProduct.values()].reduce((a, b) => a + b, 0),
+      stockValue: stmt(`SELECT COALESCE(SUM(pr.price), 0) AS v FROM inventory_pieces pi JOIN products pr ON pr.id = pi.product_id WHERE pi.status = 'In Stock'`).get().v,
+      revenue,
+      billCount,
+      grossProfit,
+      lowStockCount: lowProducts.length,
+      payMap,
+      catCounts,
+      totalItemsInStock,
+      recentSales: salesSummaries(recentRows),
+      lowProductIds,
+      recentProductIds,
+      products: productsByIds(shownIds),
+      stock: stockFor(shownIds, []),
+      boxCounts: boxCountsFor(shownIds)
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes. Every multi-step change is one transaction.
+// ---------------------------------------------------------------------------------------------
+
+function writeResult(extra = {}) {
+  return {
+    success: true,
+    data: {
+      settings: getSettings(),
+      salesCount: stmt('SELECT COUNT(*) AS c FROM sales').get().c,
+      pieceCount: stmt('SELECT COUNT(*) AS c FROM inventory_pieces').get().c,
+      boxes: decodeAll('boxes', stmt(`SELECT * FROM boxes ORDER BY ${ENTITIES.boxes.order}`).all()),
+      ...extra
+    }
   };
 }
 
 function saveProduct(data) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    const { product, variants = [], boxes = [], box_items = [], inventory_pieces = [], is_non_footwear = false } = data;
-    if (product && product.id) {
-      const pIdx = store.products.findIndex(p => p.id === product.id);
-      if (pIdx >= 0) store.products[pIdx] = { ...store.products[pIdx], ...product };
-      else store.products.unshift(product);
-    }
-    variants.forEach(v => {
-      const vIdx = store.variants.findIndex(x => x.id === v.id);
-      if (vIdx >= 0) store.variants[vIdx] = { ...store.variants[vIdx], ...v };
-      else store.variants.push(v);
-    });
-    boxes.forEach(b => {
-      const bIdx = store.boxes.findIndex(x => x.id === b.id);
-      if (bIdx >= 0) store.boxes[bIdx] = { ...store.boxes[bIdx], ...b };
-      else store.boxes.push(b);
-    });
-    box_items.forEach(bi => {
-      const biIdx = store.box_items.findIndex(x => x.id === bi.id);
-      if (biIdx >= 0) store.box_items[biIdx] = { ...store.box_items[biIdx], ...bi };
-      else store.box_items.push(bi);
-    });
-
-    if (is_non_footwear && product && product.id) {
-      const keepIds = new Set(inventory_pieces.map(p => p.id));
-      store.inventory_items = store.inventory_items.filter(pi => pi.product_id !== product.id || pi.status !== 'In Stock' || keepIds.has(pi.id));
-    }
-
-    inventory_pieces.forEach(pi => {
-      const piIdx = store.inventory_items.findIndex(x => x.id === pi.id);
-      if (piIdx >= 0) store.inventory_items[piIdx] = { ...store.inventory_items[piIdx], ...pi };
-      else store.inventory_items.push(pi);
-    });
-    saveJsonStore();
-    supabaseSync.syncProductSave(data);
-    return getBootstrapData();
-  }
-
   const { product, variants = [], boxes = [], box_items = [], inventory_pieces = [], is_non_footwear = false } = data;
 
-  const tx = db.transaction(() => {
-    // Upsert product
-    db.prepare(`
-      INSERT INTO products (id, name, sku, brand, category, cost, price, mrp, low_stock_threshold, created_at)
-      VALUES (@id, @name, @sku, @brand, @category, @cost, @price, @mrp, @low_stock_threshold, @created_at)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name,
-        sku = excluded.sku,
-        brand = excluded.brand,
-        category = excluded.category,
-        cost = excluded.cost,
-        price = excluded.price,
-        mrp = excluded.mrp,
-        low_stock_threshold = excluded.low_stock_threshold
-    `).run(product);
+  db.transaction(() => {
+    if (product && product.id) upsert('products', product);
+    // Barcode IDs are only ever issued by barcodeIds.ensureBarcodeIds(); a value from a client is ignored
+    variants.forEach(({ barcodeId, ...v }) => upsert('variants', v));
+    boxes.forEach(b => upsert('boxes', b));
+    box_items.forEach(bi => upsert('box_items', bi));
 
-    // Sync variants for this product
-    for (const v of variants) {
-      db.prepare(`
-        INSERT INTO product_variants (id, product_id, size, color, variant_code)
-        VALUES (@id, @product_id, @size, @color, @variant_code)
-        ON CONFLICT(id) DO UPDATE SET
-          size = excluded.size,
-          color = excluded.color,
-          variant_code = excluded.variant_code
-      `).run(v);
-    }
-
-    // Sync boxes
-    for (const b of boxes) {
-      db.prepare(`
-        INSERT INTO boxes (id, box_number, barcode, created_at)
-        VALUES (@id, @box_number, @barcode, @created_at)
-        ON CONFLICT(id) DO UPDATE SET
-          box_number = excluded.box_number,
-          barcode = excluded.barcode
-      `).run(b);
-    }
-
-    // Replace box items for these boxes/variants
-    for (const bi of box_items) {
-      db.prepare(`
-        INSERT OR REPLACE INTO box_items (id, box_id, variant_id, quantity)
-        VALUES (@id, @box_id, @variant_id, @quantity)
-      `).run(bi);
-    }
-
-    // Clean up excess in-stock pieces for non-footwear products when stock is directly updated
     if (is_non_footwear && product && product.id) {
-      const pieceIds = inventory_pieces.map(pi => pi.id);
-      if (pieceIds.length > 0) {
-        const placeholders = pieceIds.map(() => '?').join(',');
-        db.prepare(`DELETE FROM inventory_pieces WHERE product_id = ? AND status = 'In Stock' AND id NOT IN (${placeholders})`).run(product.id, ...pieceIds);
-      } else {
-        db.prepare(`DELETE FROM inventory_pieces WHERE product_id = ? AND status = 'In Stock'`).run(product.id);
+      const keep = ids(inventory_pieces.map(pi => pi.id));
+      stmt(`DELETE FROM inventory_pieces WHERE product_id = ? AND status = 'In Stock' AND id NOT IN ${IN_JSON}`).run(product.id, keep);
+    } else if (product && product.id) {
+      // Footwear: remove in-stock pieces dropped from an edited box/size so stock decreases persist
+      const keepIds = new Set(inventory_pieces.map(pi => pi.id));
+      const cell = stmt(`SELECT id FROM inventory_pieces WHERE product_id = ? AND box_id = ? AND variant_id = ? AND status = 'In Stock'`);
+      const remove = stmt('DELETE FROM inventory_pieces WHERE id = ?');
+      for (const bi of box_items) {
+        for (const row of cell.all(product.id, bi.box_id, bi.variant_id)) {
+          if (!keepIds.has(row.id)) remove.run(row.id);
+        }
       }
     }
 
-    // Upsert inventory pieces
-    for (const pi of inventory_pieces) {
-      db.prepare(`
-        INSERT OR REPLACE INTO inventory_pieces (id, variant_id, product_id, piece_code, barcode, box_id, status, created_at)
-        VALUES (@id, @variant_id, @product_id, @piece_code, @barcode, @box_id, @status, @created_at)
-      `).run({
-        ...pi,
-        box_id: pi.box_id || null
-      });
-    }
-  });
+    inventory_pieces.forEach(pi => upsert('inventory_items', pi));
+    barcodeIds.ensureBarcodeIds(db);
+  })();
 
-  tx();
-  autoBackupToJsonDisk();
+  invalidateSearchIndex();
   supabaseSync.syncProductSave(data);
-  return getBootstrapData();
+  return writeResult({ savedProductId: product && product.id });
 }
 
 function deleteProduct(productId) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    store.products = store.products.filter(p => p.id !== productId);
-    store.variants = store.variants.filter(v => v.product_id !== productId);
-    store.inventory_items = store.inventory_items.filter(pi => pi.product_id !== productId);
-    store.box_items = store.box_items.filter(bi => {
-      const v = store.variants.find(x => x.id === bi.variant_id);
-      return v && v.product_id !== productId;
-    });
-    saveJsonStore();
-    supabaseSync.syncProductDelete(productId);
-    return getBootstrapData();
-  }
-
-  const tx = db.transaction(() => {
-    db.prepare('DELETE FROM inventory_pieces WHERE product_id = ?').run(productId);
-    db.prepare('DELETE FROM box_items WHERE variant_id IN (SELECT id FROM product_variants WHERE product_id = ?)').run(productId);
-    db.prepare('DELETE FROM product_variants WHERE product_id = ?').run(productId);
-    db.prepare('DELETE FROM products WHERE id = ?').run(productId);
-  });
-  tx();
-  autoBackupToJsonDisk();
+  db.transaction(() => {
+    stmt('DELETE FROM inventory_pieces WHERE product_id = ?').run(productId);
+    stmt(`DELETE FROM box_items WHERE variant_id IN (SELECT id FROM product_variants WHERE product_id = ?)`).run(productId);
+    stmt('DELETE FROM product_variants WHERE product_id = ?').run(productId);
+    stmt('DELETE FROM products WHERE id = ?').run(productId);
+  })();
+  invalidateSearchIndex();
   supabaseSync.syncProductDelete(productId);
-  return getBootstrapData();
+  return writeResult();
 }
 
 function deleteInventoryPiece(pieceId) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    const piece = store.inventory_items.find(x => x.id === pieceId);
-    if (piece) {
-      if (piece.box_id && piece.variant_id) {
-        const bi = store.box_items.find(x => x.box_id === piece.box_id && x.variant_id === piece.variant_id);
-        if (bi) bi.quantity = Math.max(0, (bi.quantity || 1) - 1);
-      }
-      store.inventory_items = store.inventory_items.filter(x => x.id !== pieceId);
-      saveJsonStore();
+  db.transaction(() => {
+    const piece = stmt('SELECT * FROM inventory_pieces WHERE id = ?').get(pieceId);
+    if (!piece) return;
+    if (piece.box_id && piece.variant_id) {
+      stmt('UPDATE box_items SET quantity = MAX(0, COALESCE(quantity, 1) - 1) WHERE box_id = ? AND variant_id = ?').run(piece.box_id, piece.variant_id);
     }
-    return getBootstrapData();
-  }
-
-  const tx = db.transaction(() => {
-    const piece = db.prepare('SELECT * FROM inventory_pieces WHERE id = ?').get(pieceId);
-    if (piece) {
-      if (piece.box_id && piece.variant_id) {
-        db.prepare('UPDATE box_items SET quantity = MAX(0, quantity - 1) WHERE box_id = ? AND variant_id = ?').run(piece.box_id, piece.variant_id);
-      }
-      db.prepare('DELETE FROM inventory_pieces WHERE id = ?').run(pieceId);
-    }
-  });
-  tx();
-  autoBackupToJsonDisk();
-  return getBootstrapData();
+    stmt('DELETE FROM inventory_pieces WHERE id = ?').run(pieceId);
+  })();
+  invalidateSearchIndex();
+  return writeResult();
 }
 
+function logActivity(type, title, size, qtyChange, details) {
+  stmt(insertSql('activities')).run(encodeRecord('activities', {
+    id: 'ACT-' + Date.now(), type, title, size, qty_change: qtyChange, time: new Date().toISOString(), details
+  }));
+}
+
+/**
+ * Records a bill and its stock movement as one transaction. The totals are calculated by the billing
+ * screen and stored as given. If a pair is no longer available, nothing at all is saved.
+ */
 function completeSale(saleData) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    const { sale, items = [], soldPieceIds = [], returnedPieceIds = [] } = saleData;
-    const saleWithItems = { ...sale, items };
-    store.sales = store.sales || [];
-    store.sales.unshift(saleWithItems);
+  const { sale, items = [], soldPieceIds = [], returnedPieceIds = [] } = saleData;
+  if (!sale || !sale.id) throw new Error('Sale record is missing.');
 
-    soldPieceIds.forEach(pId => {
-      const piece = store.inventory_items.find(x => x.id === pId);
-      if (piece) piece.status = 'Sold';
-    });
-    returnedPieceIds.forEach(rId => {
-      const piece = store.inventory_items.find(x => x.id === rId);
-      if (piece) piece.status = 'In Stock';
-    });
+  db.transaction(() => {
+    const getPiece = stmt('SELECT id, piece_code, status FROM inventory_pieces WHERE id = ?');
+    for (const pieceId of soldPieceIds) {
+      if (!pieceId) continue;
+      const piece = getPiece.get(pieceId);
+      if (!piece) throw new InsufficientStockError(`A pair on this bill no longer exists in inventory (${pieceId}). The bill was not saved.`);
+      if (piece.status !== 'In Stock') throw new InsufficientStockError(`Pair ${piece.piece_code} is already ${piece.status}. The bill was not saved.`);
+    }
+    for (const pieceId of returnedPieceIds) {
+      if (pieceId && !getPiece.get(pieceId)) throw new InsufficientStockError(`A returned pair no longer exists in inventory (${pieceId}). The bill was not saved.`);
+    }
+
+    const { items: ignored, ...saleFields } = sale;
+    stmt(insertSql('sales')).run(encodeRecord('sales', saleFields));
+    const insertItem = stmt(insertSql('sale_items'));
+    for (const item of items) insertItem.run(encodeRecord('sale_items', { ...item, sale_id: sale.id }));
+
+    const setStatus = stmt('UPDATE inventory_pieces SET status = ? WHERE id = ?');
+    for (const pieceId of soldPieceIds) if (pieceId) setStatus.run('Sold', pieceId);
+    for (const pieceId of returnedPieceIds) if (pieceId) setStatus.run('In Stock', pieceId);
 
     const hasExchange = items.some(it => it.is_return);
-    store.activities = store.activities || [];
-    store.activities.unshift({
-      id: 'ACT-' + Date.now(),
-      type: hasExchange ? 'exchange' : 'sale',
-      title: `Bill #${sale.bill_number}${hasExchange ? ' (Exchange)' : ''}`,
-      size: `${items.length} items`,
-      qty_change: `₹${sale.grand_total}`,
-      time: new Date().toISOString(),
-      details: hasExchange ? `Product exchange processed via ${sale.payment_method}` : `Paid via ${sale.payment_method}`
-    });
+    logActivity(hasExchange ? 'exchange' : 'sale', `Bill #${sale.bill_number}${hasExchange ? ' (Exchange)' : ''}`, `${items.length} items`, `₹${sale.grand_total}`,
+      hasExchange ? `Product exchange processed via ${sale.payment_method}` : `Paid via ${sale.payment_method}`);
+  })();
 
-    saveJsonStore();
-    supabaseSync.syncSaleComplete(saleData);
-    return getBootstrapData();
-  }
-
-  const { sale, items, soldPieceIds = [], returnedPieceIds = [] } = saleData;
-
-  const tx = db.transaction(() => {
-    // Insert sale
-    db.prepare(`
-      INSERT INTO sales (
-        id, bill_number, date, subtotal, item_discount, overall_discount,
-        tax_amount, grand_total, payment_method, amount_received, change_amount, cashier_notes
-      ) VALUES (
-        @id, @bill_number, @date, @subtotal, @item_discount, @overall_discount,
-        @tax_amount, @grand_total, @payment_method, @amount_received, @change_amount, @cashier_notes
-      )
-    `).run(sale);
-
-    // Insert sale items (supporting is_return for exchange items)
-    const insertItem = db.prepare(`
-      INSERT INTO sale_items (
-        id, sale_id, variant_id, piece_id, piece_code, product_name_snapshot,
-        size_snapshot, colour_snapshot, box_number_snapshot, mrp_snapshot,
-        price_at_sale, quantity, discount, amount, is_return
-      ) VALUES (
-        @id, @sale_id, @variant_id, @piece_id, @piece_code, @product_name_snapshot,
-        @size_snapshot, @colour_snapshot, @box_number_snapshot, @mrp_snapshot,
-        @price_at_sale, @quantity, @discount, @amount, @is_return
-      )
-    `);
-
-    for (const item of items) {
-      insertItem.run({
-        ...item,
-        box_number_snapshot: item.box_number_snapshot || '',
-        is_return: item.is_return ? 1 : 0
-      });
-    }
-
-    // Mark sold outgoing pieces as 'Sold'
-    const updatePieceSold = db.prepare(`
-      UPDATE inventory_pieces SET status = 'Sold' WHERE id = ?
-    `);
-
-    for (const pId of soldPieceIds) {
-      if (pId) updatePieceSold.run(pId);
-    }
-
-    // Restock returned incoming exchange pieces back to 'In Stock'
-    const updatePieceReturn = db.prepare(`
-      UPDATE inventory_pieces SET status = 'In Stock' WHERE id = ?
-    `);
-
-    for (const rId of returnedPieceIds) {
-      if (rId) updatePieceReturn.run(rId);
-    }
-
-    // Log Activity
-    const hasExchange = items.some(it => it.is_return);
-    db.prepare(`
-      INSERT INTO activities (id, type, title, size, qty_change, time, details)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      'ACT-' + Date.now(),
-      hasExchange ? 'exchange' : 'sale',
-      `Bill #${sale.bill_number}${hasExchange ? ' (Exchange)' : ''}`,
-      `${items.length} items`,
-      `₹${sale.grand_total}`,
-      new Date().toISOString(),
-      hasExchange ? `Product exchange processed via ${sale.payment_method}` : `Paid via ${sale.payment_method}`
-    );
-  });
-
-  tx();
-  autoBackupToJsonDisk();
   supabaseSync.syncSaleComplete(saleData);
-  return getBootstrapData();
-}
-
-function updateSettings(settings) {
-  const db = getDb();
-  if (!db) {
-    const store = loadJsonStore(true);
-    store.settings = { ...(store.settings || {}), ...settings };
-    saveJsonStore();
-    supabaseSync.syncSettings(store.settings);
-    return getBootstrapData();
-  }
-
-  const existingRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('store_settings');
-  const existing = existingRow ? JSON.parse(existingRow.value) : {};
-  const merged = { ...existing, ...settings };
-  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(merged));
-  
-  try {
-    const store = loadJsonStore(true);
-    store.settings = merged;
-    saveJsonStore();
-  } catch (e) {
-    console.warn('Could not write settings to JSON store:', e.message);
-  }
-
-  autoBackupToJsonDisk();
-  supabaseSync.syncSettings(merged);
-  return getBootstrapData();
+  return writeResult();
 }
 
 function cancelSale(saleId) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    const sale = (store.sales || []).find(s => s.id === saleId);
-    const items = sale ? (sale.items || []) : [];
-    items.forEach(it => {
-      if (it.piece_id) {
-        const piece = store.inventory_items.find(x => x.id === it.piece_id);
-        if (piece) {
-          piece.status = it.is_return ? 'Sold' : 'In Stock';
-        }
-      }
-    });
-    store.sales = (store.sales || []).filter(s => s.id !== saleId);
-    store.activities = store.activities || [];
-    store.activities.unshift({
-      id: 'ACT-' + Date.now(),
-      type: 'adjust',
-      title: `Cancelled Sale ${saleId}`,
-      size: `${items.length} items`,
-      qty_change: `+${items.length} pairs`,
-      time: new Date().toISOString(),
-      details: 'Bill cancelled and inventory adjusted'
-    });
-    saveJsonStore();
-    supabaseSync.syncSaleCancel(saleId, items);
-    return getBootstrapData();
-  }
-
   let items = [];
-  const tx = db.transaction(() => {
-    // Find sale items to restore piece status
-    items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId);
-    const updatePieceStock = db.prepare("UPDATE inventory_pieces SET status = 'In Stock' WHERE id = ?");
-    const updatePieceSold = db.prepare("UPDATE inventory_pieces SET status = 'Sold' WHERE id = ?");
-
+  db.transaction(() => {
+    items = decodeAll('sale_items', stmt('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId));
+    const setStatus = stmt('UPDATE inventory_pieces SET status = ? WHERE id = ?');
     for (const it of items) {
-      if (it.piece_id) {
-        if (it.is_return) {
-          // If this bill was an exchange return, cancelling reverts it back to Sold
-          updatePieceSold.run(it.piece_id);
-        } else {
-          // Normal sold item reverts to In Stock
-          updatePieceStock.run(it.piece_id);
-        }
-      }
+      // Cancelling an exchange return puts that pair back to Sold; a normal sold pair returns to stock
+      if (it.piece_id) setStatus.run(it.is_return ? 'Sold' : 'In Stock', it.piece_id);
     }
-    // Delete sale items and sale
-    db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(saleId);
-    db.prepare('DELETE FROM sales WHERE id = ?').run(saleId);
-
-    // Log Activity
-    db.prepare(`
-      INSERT INTO activities (id, type, title, size, qty_change, time, details)
-      VALUES (?, 'adjust', ?, ?, ?, ?, ?)
-    `).run(
-      'ACT-' + Date.now(),
-      `Cancelled Sale ${saleId}`,
-      `${items.length} items`,
-      `+${items.length} pairs`,
-      new Date().toISOString(),
-      'Bill cancelled and inventory adjusted'
-    );
-  });
-  tx();
-  autoBackupToJsonDisk();
+    stmt('DELETE FROM sale_items WHERE sale_id = ?').run(saleId);
+    stmt('DELETE FROM sales WHERE id = ?').run(saleId);
+    logActivity('adjust', `Cancelled Sale ${saleId}`, `${items.length} items`, `+${items.length} pairs`, 'Bill cancelled and inventory adjusted');
+  })();
   supabaseSync.syncSaleCancel(saleId, items);
-  return getBootstrapData();
+  return writeResult();
 }
 
 function createBox(boxData) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    const idx = store.boxes.findIndex(b => b.id === boxData.id);
-    if (idx >= 0) store.boxes[idx] = { ...store.boxes[idx], ...boxData };
-    else store.boxes.push(boxData);
-    saveJsonStore();
-    supabaseSync.syncBoxCreate(boxData);
-    return getBootstrapData();
-  }
-
-  db.prepare(`
-    INSERT INTO boxes (id, box_number, barcode, created_at)
-    VALUES (@id, @box_number, @barcode, @created_at)
-    ON CONFLICT(id) DO UPDATE SET
-      box_number = excluded.box_number,
-      barcode = excluded.barcode
-  `).run(boxData);
-  autoBackupToJsonDisk();
+  db.transaction(() => upsert('boxes', boxData))();
+  invalidateSearchIndex();
   supabaseSync.syncBoxCreate(boxData);
-  return getBootstrapData();
+  return writeResult();
 }
 
-function syncFullState(payload) {
+function updateSettings(incoming) {
   const db = getDb();
-  if (!db) {
-    const store = loadJsonStore();
-    if (payload.settings) store.settings = { ...(store.settings || {}), ...payload.settings };
-    if (Array.isArray(payload.products)) store.products = payload.products;
-    if (Array.isArray(payload.variants)) store.variants = payload.variants;
-    if (Array.isArray(payload.boxes)) store.boxes = payload.boxes;
-    if (Array.isArray(payload.box_items)) store.box_items = payload.box_items;
-    if (Array.isArray(payload.inventory_items)) store.inventory_items = payload.inventory_items;
-    if (Array.isArray(payload.sales)) store.sales = payload.sales;
-    if (Array.isArray(payload.activities)) store.activities = payload.activities;
-    saveJsonStore();
-    supabaseSync.syncFullState(payload);
-    return getBootstrapData();
+  // The counter lives in app_meta. A copy in settings can only raise it, never lower it.
+  const { barcodeIdNext, ...fields } = incoming || {};
+  db.transaction(() => {
+    const merged = { ...readSettings(db), ...fields };
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(merged));
+    if (Number(barcodeIdNext)) barcodeIds.raiseNextId(db, Number(barcodeIdNext));
+  })();
+  supabaseSync.syncSettings(readSettings(db));
+  return writeResult();
+}
+
+/**
+ * Restores a JSON backup: replaces the store in one transaction, verified before it commits. Sections
+ * the file does not contain are kept. The API layer takes a SQLite backup of the current data first.
+ * Variants already known keep their Barcode IDs even if the file predates them.
+ */
+function replaceAll(payload) {
+  const db = getDb();
+  const current = migration.readFullState(db);
+  const source = { settings: current.settings };
+  for (const section of ['products', 'variants', 'boxes', 'box_items', 'inventory_items', 'sales', 'activities']) {
+    source[section] = Array.isArray(payload[section]) ? payload[section] : current[section];
   }
-
-  const { products, variants, boxes, box_items, inventory_items, sales, activities, settings } = payload;
-
-  const tx = db.transaction(() => {
-    if (settings) {
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('store_settings', JSON.stringify(settings));
+  let counterFloor = 0;
+  if (payload.settings) {
+    const { barcodeIdNext, ...settings } = payload.settings;
+    source.settings = { ...current.settings, ...settings };
+    counterFloor = Number(barcodeIdNext) || 0;
+  }
+  // The unique index would reject an ID repeated in the file: keep the first, the allocator reissues the rest
+  const seenIds = new Set();
+  source.variants = source.variants.map(v => {
+    const id = barcodeIds.normalizeBarcodeId(v.barcodeId);
+    if (id && seenIds.has(id)) {
+      const { barcodeId, ...rest } = v;
+      return rest;
     }
-
-    if (Array.isArray(products)) {
-      db.prepare('DELETE FROM products').run();
-      const insert = db.prepare(`
-        INSERT INTO products (id, name, sku, brand, category, cost, price, mrp, low_stock_threshold, created_at)
-        VALUES (@id, @name, @sku, @brand, @category, @cost, @price, @mrp, @low_stock_threshold, @created_at)
-      `);
-      for (const p of products) {
-        insert.run({
-          id: p.id,
-          name: p.name,
-          sku: p.sku || '',
-          brand: p.brand || 'Generic',
-          category: p.category || 'Casual',
-          cost: Number(p.cost || 0),
-          price: Number(p.price || 0),
-          mrp: Number(p.mrp || p.price || 0),
-          low_stock_threshold: Number(p.low_stock_threshold || 5),
-          created_at: p.created_at || new Date().toISOString()
-        });
-      }
-    }
-
-    if (Array.isArray(variants)) {
-      db.prepare('DELETE FROM product_variants').run();
-      const insert = db.prepare(`
-        INSERT INTO product_variants (id, product_id, size, color, variant_code)
-        VALUES (@id, @product_id, @size, @color, @variant_code)
-      `);
-      for (const v of variants) {
-        insert.run(v);
-      }
-    }
-
-    if (Array.isArray(boxes)) {
-      db.prepare('DELETE FROM boxes').run();
-      const insert = db.prepare(`
-        INSERT INTO boxes (id, box_number, barcode, created_at)
-        VALUES (@id, @box_number, @barcode, @created_at)
-      `);
-      for (const b of boxes) {
-        insert.run({
-          id: b.id,
-          box_number: b.box_number,
-          barcode: b.barcode || b.box_number,
-          created_at: b.created_at || new Date().toISOString()
-        });
-      }
-    }
-
-    if (Array.isArray(box_items)) {
-      db.prepare('DELETE FROM box_items').run();
-      const insert = db.prepare(`
-        INSERT INTO box_items (id, box_id, variant_id, quantity)
-        VALUES (@id, @box_id, @variant_id, @quantity)
-      `);
-      for (const bi of box_items) {
-        insert.run(bi);
-      }
-    }
-
-    if (Array.isArray(inventory_items)) {
-      db.prepare('DELETE FROM inventory_pieces').run();
-      const insert = db.prepare(`
-        INSERT INTO inventory_pieces (id, variant_id, product_id, piece_code, barcode, box_id, status, created_at)
-        VALUES (@id, @variant_id, @product_id, @piece_code, @barcode, @box_id, @status, @created_at)
-      `);
-      for (const pi of inventory_items) {
-        insert.run(pi);
-      }
-    }
-
-    if (Array.isArray(sales)) {
-      db.prepare('DELETE FROM sale_items').run();
-      db.prepare('DELETE FROM sales').run();
-      const insertSale = db.prepare(`
-        INSERT INTO sales (
-          id, bill_number, date, subtotal, item_discount, overall_discount,
-          tax_amount, grand_total, payment_method, amount_received, change_amount, cashier_notes
-        ) VALUES (
-          @id, @bill_number, @date, @subtotal, @item_discount, @overall_discount,
-          @tax_amount, @grand_total, @payment_method, @amount_received, @change_amount, @cashier_notes
-        )
-      `);
-      const insertItem = db.prepare(`
-        INSERT INTO sale_items (
-          id, sale_id, variant_id, piece_id, piece_code, product_name_snapshot,
-          size_snapshot, colour_snapshot, box_number_snapshot, mrp_snapshot,
-          price_at_sale, quantity, discount, amount
-        ) VALUES (
-          @id, @sale_id, @variant_id, @piece_id, @piece_code, @product_name_snapshot,
-          @size_snapshot, @colour_snapshot, @box_number_snapshot, @mrp_snapshot,
-          @price_at_sale, @quantity, @discount, @amount
-        )
-      `);
-
-      for (const s of sales) {
-        insertSale.run({
-          id: s.id || ('SALE-' + Math.random().toString(36).substring(2, 9)),
-          bill_number: s.bill_number || ('BILL-' + Date.now()),
-          date: s.date || new Date().toISOString(),
-          subtotal: Number(s.subtotal || s.total || 0),
-          item_discount: Number(s.item_discount || 0),
-          overall_discount: Number(s.overall_discount || s.discount || 0),
-          tax_amount: Number(s.tax_amount || 0),
-          grand_total: Number(s.grand_total || s.total || 0),
-          payment_method: s.payment_method || s.payment || 'Cash',
-          amount_received: Number(s.amount_received || s.total || 0),
-          change_amount: Number(s.change_amount || 0),
-          cashier_notes: s.cashier_notes || ''
-        });
-
-        if (Array.isArray(s.items)) {
-          for (const it of s.items) {
-            insertItem.run({
-              id: it.id || ('SI-' + Math.random().toString(36).substring(2, 9)),
-              sale_id: s.id,
-              variant_id: it.variant_id || null,
-              piece_id: it.piece_id || null,
-              piece_code: it.piece_code || '',
-              product_name_snapshot: it.product_name_snapshot || it.name || 'Shoe',
-              size_snapshot: it.size_snapshot || it.size || '',
-              colour_snapshot: it.colour_snapshot || it.color || '',
-              box_number_snapshot: it.box_number_snapshot || it.box_number || '',
-              mrp_snapshot: Number(it.mrp_snapshot || it.mrp || it.price || 0),
-              price_at_sale: Number(it.price_at_sale || it.price || 0),
-              quantity: Number(it.quantity || 1),
-              discount: Number(it.discount || 0),
-              amount: Number(it.amount || it.price || 0)
-            });
-          }
-        }
-      }
-    }
+    if (id) seenIds.add(id);
+    return v;
   });
 
-  tx();
-  autoBackupToJsonDisk();
+  let report;
+  db.transaction(() => {
+    // Children first, so foreign keys stay enforced throughout
+    for (const table of ['sale_items', 'sales', 'inventory_pieces', 'box_items', 'product_variants', 'boxes', 'products', 'activities']) {
+      db.prepare(`DELETE FROM ${table}`).run();
+    }
+    const imported = migration.importState(db, source);
+    report = migration.verifyImport(db, imported);
+    if (counterFloor) barcodeIds.raiseNextId(db, counterFloor);
+    barcodeIds.ensureBarcodeIds(db);
+  })();
+  invalidateSearchIndex();
   supabaseSync.syncFullState(payload);
-  return getBootstrapData();
+  return writeResult({ report });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backups
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A consistent copy through SQLite's online backup API, which includes anything still in the WAL.
+ * Never copy the .sqlite file on its own while the app is running.
+ */
+async function backupDatabase(reason = 'manual') {
+  const db = getDb();
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const stampText = new Date().toISOString().replace(/[:.]/g, '-');
+  const target = path.join(BACKUP_DIR, `maulana_pos_store.${reason}-${stampText}.sqlite`);
+  await db.backup(target);
+  // Leaving WAL mode makes the backup one self-contained file, with no -wal or -shm beside it
+  const check = openDatabaseFile(target);
+  check.pragma('journal_mode = DELETE');
+  const integrity = check.prepare('PRAGMA integrity_check').get().integrity_check;
+  check.close();
+  if (integrity !== 'ok') {
+    fs.rmSync(target, { force: true });
+    throw new Error(`Backup failed its integrity check: ${integrity}`);
+  }
+  return { path: target, size: fs.statSync(target).size };
+}
+
+function scheduleDailyBackup() {
+  const today = new Date().toISOString().slice(0, 10);
+  const timer = setTimeout(async () => {
+    try {
+      if (!dbInstance) return;
+      const existing = fs.existsSync(BACKUP_DIR) ? fs.readdirSync(BACKUP_DIR) : [];
+      if (existing.some(f => f.startsWith(`maulana_pos_store.daily-${today}`))) return;
+      await backupDatabase('daily');
+      // Only the rolling daily copies are pruned. Migration, manual and pre-restore backups are kept.
+      const daily = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith('maulana_pos_store.daily-')).sort();
+      daily.slice(0, Math.max(0, daily.length - DAILY_BACKUPS_KEPT)).forEach(f => fs.rmSync(path.join(BACKUP_DIR, f), { force: true }));
+    } catch (err) {
+      console.warn('Daily database backup failed:', err.message);
+    }
+  }, 5000);
+  if (timer.unref) timer.unref();
+}
+
+function getSystemStorageInfo() {
+  const exists = fs.existsSync(STORE_PATH);
+  const jsonExists = fs.existsSync(JSON_ORIGINAL_PATH);
+  return {
+    success: true,
+    sqlitePath: STORE_PATH,
+    sqliteSize: exists ? fs.statSync(STORE_PATH).size : 0,
+    jsonPath: JSON_ORIGINAL_PATH,
+    jsonSize: jsonExists ? fs.statSync(JSON_ORIGINAL_PATH).size : 0,
+    backupDir: BACKUP_DIR,
+    lastUpdated: new Date().toISOString()
+  };
 }
 
 module.exports = {
+  BlockedError,
+  InsufficientStockError,
   getDb,
+  closeDb,
   getBootstrapData,
+  getAppBootstrap,
+  getFullState,
+  getSettings,
+  queryProducts,
+  getProductBundle,
+  getPiecesByIds,
+  queryPieces,
+  getLabelFilters,
+  getVariantCodes,
+  getUsedPieceCodes,
+  getBoxesSummary,
+  getBoxContents,
+  scanContext,
+  getPiecesFor,
+  listSales,
+  getSale,
+  getReportDataset,
+  getDashboard,
   saveProduct,
   deleteProduct,
   deleteInventoryPiece,
@@ -1115,7 +1218,9 @@ module.exports = {
   cancelSale,
   createBox,
   updateSettings,
-  syncFullState,
-  autoBackupToJsonDisk,
-  getSystemStorageInfo
+  replaceAll,
+  backupDatabase,
+  getSystemStorageInfo,
+  setMigrationOptionsForTest,
+  SCHEMA_VERSION
 };

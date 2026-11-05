@@ -5,16 +5,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Maulana Shoes — POS & Inventory Management</title>
-  <!-- Google Fonts: Inter -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap"
-    rel="stylesheet">
-  <!-- Google Material Symbols -->
-  <link rel="stylesheet"
-    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
-  <!-- JsBarcode Library for Barcode Generation -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.5/JsBarcode.all.min.js"></script>
+  <!-- Local fonts (offline): Inter + Material Symbols Outlined -->
+  <link rel="stylesheet" href="./src/assets/fonts/fonts.css" />
+  <!-- JsBarcode Library for Barcode Generation (bundled from node_modules, works offline).
+       Module scripts run before DOMContentLoaded, so window.JsBarcode is set before initData. -->
+  <script type="module" src="./src/lib/barcode.ts"></script>
   <style>
     /* ============================================================
        RESPONSIVE SCREEN FIT SYSTEM (FITS LAPTOPS TO LARGE LCDs)
@@ -2213,7 +2208,7 @@
             </div>
             <div style="min-width:280px; flex:1; max-width:400px;">
               <input id="prodSearchInput" placeholder="Search shoe name, brand, SKU, size, or box..."
-                oninput="renderProducts()">
+                oninput="debounceCall('products', renderProducts)">
             </div>
           </div>
 
@@ -2258,7 +2253,7 @@
             <div style="grid-column: span 2;">
               <label>Search Inventory</label>
               <input id="invSearch" placeholder="Search product, SKU, size, colour, box number or barcode..."
-                oninput="renderInventory()">
+                oninput="debounceCall('inventory', renderInventory)">
             </div>
             <div>
               <label>Filter Category</label>
@@ -2333,7 +2328,7 @@
                 </div>
               </div>
               <input id="scanId" class="scanner-input" placeholder="Scan barcode or enter SKU..." autofocus
-                onkeydown="handleScannerKeyDown(event)" oninput="handleBillingScannerInput()">
+                onkeydown="handleScannerKeyDown(event)" oninput="debounceCall('billingScan', handleBillingScannerInput)">
               <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-top:8px;">
                 <button type="button" class="btn primary" id="btnAddScannedBtn" onclick="addScannedCodeToBill()" style="justify-content:center; padding:8px 12px; font-weight:800;">
                   <span class="material-symbols-outlined">add_shopping_cart</span> Add Item
@@ -2353,7 +2348,7 @@
               </div>
               <input id="catalogFilterInput" placeholder="Filter catalog by model, brand, size..."
                 style="padding:7px 10px; font-size:13px; font-weight:600; margin-bottom:6px;"
-                oninput="renderQuickCatalog()">
+                oninput="debounceCall('catalog', () => renderQuickCatalog())">
               <div id="catalogListContainer" class="catalog-list"></div>
             </div>
           </div>
@@ -2484,7 +2479,7 @@
             <div>
               <label>Search Label / SKU</label>
               <input id="lblSearchInput" placeholder="Search piece ID, SKU, product..."
-                oninput="renderBarcodeLabelsPage(true)">
+                oninput="debounceCall('labels', () => renderBarcodeLabelsPage(true))">
             </div>
             <div>
               <label>Product</label>
@@ -2628,7 +2623,7 @@
               <div>
                 <label>Search Bill No or Product</label>
                 <input id="salesSearchInput" placeholder="Search bill number (e.g. MSC-...) or shoe..."
-                  oninput="renderSalesHistory()">
+                  oninput="debounceCall('sales', () => renderSalesHistory())">
               </div>
               <div>
                 <label>Filter Date</label>
@@ -2944,8 +2939,8 @@
 
           </div>
           <p style="font-size:13px; font-weight:600; color:#334155; margin-bottom:14px;">
-            Your store data is continuously preserved across multiple local storage layers on this computer so nothing
-            is ever lost:
+            Your store data is kept in a SQLite database on this computer, with an automatic copy each day. Your original
+            data file is kept unchanged as a recovery backup.
           </p>
 
 
@@ -3084,9 +3079,6 @@
           <div class="form-section" id="variantFormSection">
             <div class="form-section-title"><span class="material-symbols-outlined"
                 style="font-size:16px;">palette</span> 2. Size & Colour Variants</div>
-            <p id="variantSectionSubtitle" style="font-size:12px; color:var(--text-muted); margin-bottom:8px;">Footwear
-              products have multiple
-              sizes. Each variant is trackable independently:</p>
             <div id="variantsContainer" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;"></div>
             <div
               style="background:#ffffff; border:1.5px solid var(--border-color); border-radius:var(--radius-sm); padding:8px 10px; display:flex; gap:10px; align-items:flex-end;">
@@ -3214,7 +3206,7 @@
       <div class="modal-body">
         <input id="modalSearchInput" placeholder="Type shoe name, brand, SKU, size, or box..."
           style="font-size:14.5px; padding:9px; font-weight:700; margin-bottom:12px;"
-          oninput="renderModalSearchResults()">
+          oninput="debounceCall('modalSearch', renderModalSearchResults)">
         <div class="table-responsive" style="max-height:380px;">
           <table>
             <thead>
@@ -3334,26 +3326,23 @@
   <!-- APPLICATION SCRIPT LOGIC (PERSISTENT & REACTIVE) -->
   <!-- ============================================================ -->
   <script>
-    // Local-First Storage Keys (Fallback & Cache)
+    // Screen preferences only. Business data lives in SQLite, in the main process.
     const STORAGE_PREFIX = 'maulana_';
-    const PROD_KEY = STORAGE_PREFIX + 'products_v2';
-    const VAR_KEY = STORAGE_PREFIX + 'variants_v2';
-    const BOX_KEY = STORAGE_PREFIX + 'boxes_v2';
-    const ITEM_KEY = STORAGE_PREFIX + 'box_items_v2';
-    const SALES_KEY = STORAGE_PREFIX + 'sales_v2';
-    const ACT_KEY = STORAGE_PREFIX + 'activities_v2';
-    const PIECE_KEY = STORAGE_PREFIX + 'inventory_items_v2';
-    const SETTINGS_KEY = STORAGE_PREFIX + 'settings_v2';
     const ZOOM_KEY = STORAGE_PREFIX + 'screen_zoom';
 
     // Application Master State
+    // products, variants and inventory_items hold only what the current screen has loaded (its
+    // "working set"), never the whole store. Anything that needs the complete data asks the database
+    // service, which also does the searching, so results are never limited to what is loaded here.
     let products = [];
     let variants = [];
-    let boxes = [];
-    let box_items = [];
     let inventory_items = [];
-    let sales = [];
-    let activities = [];
+    let boxes = [];
+    const stockCache = { products: {}, variants: {} };
+    const boxCountCache = {};
+    let knownCategories = [];
+    let salesCount = 0;
+    let totalPieceCount = 0;
     let settings = {
       storeName: 'Maulana Shoes',
       storeAddress: 'Begumpeth, Solapur, Maharashtra, India',
@@ -3443,13 +3432,190 @@
       return false;
     }
 
+    // Canonical form of a numeric Barcode ID (no leading zeros), or null when the value is not
+    // purely numeric. Keep in sync with normalizeBarcodeId() in server/barcodeIds.cjs.
+    function normalizeBarcodeId(value) {
+      const text = String(value === undefined || value === null ? '' : value).trim();
+      if (!/^\d+$/.test(text)) return null;
+      return text.replace(/^0+(?=\d)/, '');
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Database service access
+    // ------------------------------------------------------------------------------------------
+    async function api(path, options) {
+      const resp = await fetch('/api/pos' + path, options);
+      const res = await resp.json().catch(() => null);
+      if (!resp.ok || !res || res.success === false) {
+        if (res && res.blocked) showDatabaseBlocked(res);
+        const err = new Error((res && res.error) || `HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
+      return res.data !== undefined ? res.data : res;
+    }
+
+    function apiPost(path, body) {
+      return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    }
+
+    function queryString(params) {
+      const qs = new URLSearchParams();
+      Object.keys(params).forEach(k => {
+        if (params[k] !== undefined && params[k] !== null && params[k] !== '') qs.set(k, params[k]);
+      });
+      return qs.toString();
+    }
+
+    // The database could not be opened or the migration did not verify: nothing may be sold or saved
+    function showDatabaseBlocked(res) {
+      if (document.getElementById('databaseBlockedOverlay')) return;
+      const overlay = document.createElement('div');
+      overlay.id = 'databaseBlockedOverlay';
+      overlay.style.cssText = 'position:fixed; inset:0; z-index:100000; background:#09090b; color:#ffffff; display:flex; align-items:center; justify-content:center; padding:32px;';
+      const box = document.createElement('div');
+      box.style.cssText = 'max-width:720px; font-size:15px; line-height:1.5;';
+      const title = document.createElement('h2');
+      title.textContent = 'The store database could not be opened';
+      const msg = document.createElement('p');
+      msg.textContent = res.error || 'Unknown error';
+      const rec = document.createElement('p');
+      rec.style.fontWeight = '700';
+      rec.textContent = res.recovery || 'Your data has not been changed.';
+      box.append(title, msg, rec);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+    }
+
+    function mergeStock(data) {
+      if (data && data.stock) {
+        Object.assign(stockCache.products, data.stock.products);
+        Object.assign(stockCache.variants, data.stock.variants);
+      }
+      if (data && data.boxCounts) Object.assign(boxCountCache, data.boxCounts);
+    }
+
+    function setWorkingSet(data) {
+      products = data.products || [];
+      variants = data.variants || [];
+      inventory_items = data.inventory_items || [];
+      mergeStock(data);
+    }
+
+    function addToWorkingSet(data) {
+      const merge = (current, incoming) => {
+        if (!incoming || !incoming.length) return current;
+        const incomingIds = new Set(incoming.map(x => x.id));
+        return current.filter(x => !incomingIds.has(x.id)).concat(incoming);
+      };
+      products = merge(products, data.products);
+      variants = merge(variants, data.variants);
+      inventory_items = merge(inventory_items, data.inventory_items);
+      mergeStock(data);
+    }
+
+    // Applies what every write returns
+    function applyWriteResult(data) {
+      if (!data) return;
+      if (data.settings) settings = { ...settings, ...data.settings };
+      if (data.boxes) boxes = data.boxes;
+      if (data.salesCount !== undefined) salesCount = data.salesCount;
+      if (data.pieceCount !== undefined) totalPieceCount = data.pieceCount;
+      labelFiltersCache = null;
+      scheduleLinkedFolderBackup();
+    }
+
+    function isPageActive(pageId) {
+      const el = document.getElementById(pageId);
+      return Boolean(el && el.classList.contains('active'));
+    }
+
+    const debounceTimers = {};
+    function debounceCall(key, fn, ms = 250) {
+      clearTimeout(debounceTimers[key]);
+      debounceTimers[key] = setTimeout(fn, ms);
+    }
+
+    // State of the batched lists. token discards a response when a newer request has started.
+    const LIST_BATCH = { products: 100, inventory: 100, labels: 100, catalog: 50 };
+    const listStates = {
+      products: { token: 0, items: [], total: 0, signature: null },
+      inventory: { token: 0, items: [], total: 0, signature: null },
+      labels: { token: 0, items: [], total: 0, signature: null },
+      catalog: { token: 0, items: [], total: 0, signature: null }
+    };
+    const loadMoreObservers = {};
+
+    // Loads the next batch, or (re)loads from the top. Re-rendering the same query keeps as many rows
+    // as were already showing. Returns null if a newer request has overtaken this one.
+    async function loadListBatch(key, signature, append, fetchPage, itemsOf) {
+      const st = listStates[key];
+      const token = ++st.token;
+      const batch = LIST_BATCH[key];
+      const sameQuery = st.signature === signature;
+      const offset = append && sameQuery ? st.items.length : 0;
+      const limit = append && sameQuery ? batch : Math.max(batch, sameQuery ? st.items.length : 0);
+      const data = await fetchPage(offset, limit);
+      if (token !== st.token) return null;
+      const incoming = itemsOf(data);
+      if (offset === 0) {
+        st.items = incoming;
+        setWorkingSet(data);
+      } else {
+        const seen = new Set(st.items.map(x => x.id));
+        st.items = st.items.concat(incoming.filter(x => !seen.has(x.id)));
+        addToWorkingSet(data);
+      }
+      st.total = data.total;
+      st.signature = signature;
+      return data;
+    }
+
+    // Adds "Load more" under a list, and loads the next batch by itself when scrolled into view
+    function appendLoadMore(key, container, onMore) {
+      const st = listStates[key];
+      if (loadMoreObservers[key]) {
+        loadMoreObservers[key].disconnect();
+        loadMoreObservers[key] = null;
+      }
+      if (st.items.length >= st.total) return;
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'text-align:center; padding:12px;';
+      const btn = document.createElement('button');
+      btn.className = 'btn sm';
+      btn.type = 'button';
+      btn.textContent = `Load more (showing ${st.items.length} of ${st.total})`;
+      btn.onclick = onMore;
+      wrap.appendChild(btn);
+      container.appendChild(wrap);
+      if (window.IntersectionObserver) {
+        const observer = new IntersectionObserver(entries => {
+          if (entries.some(e => e.isIntersecting)) {
+            observer.disconnect();
+            loadMoreObservers[key] = null;
+            onMore();
+          }
+        });
+        observer.observe(wrap);
+        loadMoreObservers[key] = observer;
+      }
+    }
+
+    // The value a newly printed label encodes: the variant's compact Barcode ID, or the legacy piece
+    // barcode for a variant that has not received an ID yet (e.g. saved while the server was down).
+    function getLabelBarcodeValue(piece) {
+      const v = variants.find(x => x.id === piece.variant_id);
+      return (v && v.barcodeId) || piece.barcode || piece.piece_code || '';
+    }
+
+    function isCompactBarcodeValue(value) {
+      return /^\d+$/.test(String(value || '').trim());
+    }
+
     // ============================================================
     // ============================================================
-    // SYSTEM LOCAL STORAGE ENGINE (INDEXEDDB + DISK + LOCAL STORAGE)
+    // STORAGE STATUS AND THE OPTIONAL LINKED BACKUP FOLDER
     // ============================================================
-    const IDB_NAME = 'MaulanaPOS_SystemStorage';
-    const IDB_VERSION = 1;
-    let idbInstance = null;
     let customPcDirectoryHandle = null;
     let systemStorageStatus = {
       sqlitePath: 'maulana_pos.sqlite',
@@ -3457,50 +3623,6 @@
       jsonPath: 'maulana_pos_data.json',
       jsonSize: 25882
     };
-
-    function openIndexedDB() {
-      return new Promise((resolve) => {
-        if (!window.indexedDB) return resolve(null);
-        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-        req.onupgradeneeded = (e) => {
-          const db = e.target.result;
-          if (!db.objectStoreNames.contains('app_state')) {
-            db.createObjectStore('app_state', { keyPath: 'key' });
-          }
-        };
-        req.onsuccess = (e) => {
-          idbInstance = e.target.result;
-          resolve(idbInstance);
-        };
-        req.onerror = () => resolve(null);
-      });
-    }
-
-    async function saveToIndexedDB(key, val) {
-      if (!idbInstance) await openIndexedDB();
-      if (!idbInstance) return;
-      try {
-        const tx = idbInstance.transaction('app_state', 'readwrite');
-        tx.objectStore('app_state').put({ key, data: val, updated_at: new Date().toISOString() });
-      } catch (e) {
-        console.warn('IndexedDB save warning:', e);
-      }
-    }
-
-    async function loadFromIndexedDB(key) {
-      if (!idbInstance) await openIndexedDB();
-      if (!idbInstance) return null;
-      return new Promise((resolve) => {
-        try {
-          const tx = idbInstance.transaction('app_state', 'readonly');
-          const req = tx.objectStore('app_state').get(key);
-          req.onsuccess = (e) => resolve(e.target.result ? e.target.result.data : null);
-          req.onerror = () => resolve(null);
-        } catch (e) {
-          resolve(null);
-        }
-      });
-    }
 
     async function fetchSystemStorageStatus() {
       try {
@@ -3518,7 +3640,6 @@
     function updateSystemStorageUI() {
       const sqlEl = document.getElementById('sysSqliteInfo');
       const jsonEl = document.getElementById('sysJsonInfo');
-      const idbEl = document.getElementById('sysIdbInfo');
       const folderEl = document.getElementById('sysFolderStatusText');
 
       if (sqlEl && systemStorageStatus.sqliteSize) {
@@ -3527,15 +3648,12 @@
       }
       if (jsonEl && systemStorageStatus.jsonSize) {
         const kb = (systemStorageStatus.jsonSize / 1024).toFixed(1);
-        jsonEl.textContent = `Size: ${kb} KB • Auto-Saved to Disk`;
-      }
-      if (idbEl) {
-        idbEl.textContent = `IndexedDB Active (${products.length} models, ${inventory_items.length} pairs)`;
+        jsonEl.textContent = `Size: ${kb} KB • Original file, kept unchanged`;
       }
       if (folderEl) {
         const savedFolder = localStorage.getItem('maulana_pc_folder_name');
         if (customPcDirectoryHandle || savedFolder) {
-          folderEl.innerHTML = `<span style="color:#16a34a; font-weight:700;"><span class="material-symbols-outlined" style="font-size:14px; vertical-align:middle;">check_circle</span> Active: "${customPcDirectoryHandle ? customPcDirectoryHandle.name : savedFolder}"</span> (Auto-writing maulana_pos_data.json on every change)`;
+          folderEl.innerHTML = `<span style="color:#16a34a; font-weight:700;"><span class="material-symbols-outlined" style="font-size:14px; vertical-align:middle;">check_circle</span> Active: "${customPcDirectoryHandle ? customPcDirectoryHandle.name : savedFolder}"</span> (A backup copy is written here after every change)`;
         } else {
           folderEl.textContent = 'Not connected. Select a folder on your computer to auto-write backup files on every sale.';
         }
@@ -3552,21 +3670,7 @@
         const dirName = customPcDirectoryHandle.name || 'Selected Folder';
         localStorage.setItem('maulana_pc_folder_name', dirName);
 
-        const fullState = {
-          settings,
-          products,
-          variants,
-          boxes,
-          box_items,
-          inventory_items,
-          sales,
-          activities,
-          saved_at: new Date().toISOString()
-        };
-        const fileHandle = await customPcDirectoryHandle.getFileHandle('maulana_pos_data.json', { create: true });
-        const writable = await fileHandle.createWritable();
-        await writable.write(JSON.stringify(fullState, null, 2));
-        await writable.close();
+        await writeLinkedFolderBackup();
 
         showToast(`Linked PC folder "${dirName}". Data will auto-save to this folder on every change!`, 'success');
         updateSystemStorageUI();
@@ -3578,22 +3682,14 @@
     }
 
     async function saveToSystemLocalStorageNow() {
-      let serverSaved = false;
       try {
-        const resp = await fetch('/api/pos/save-system-backup', { method: 'POST' });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.success && res.data) {
-            serverSaved = true;
-            systemStorageStatus = res.data;
-          }
-        }
-      } catch (e) { }
-
-      exportBackupAction();
-      showToast(serverSaved
-        ? 'Successfully saved to PC Local Storage (maulana_pos.sqlite & maulana_pos_data.json) and downloaded copy!'
-        : 'Saved to System Local Storage and downloaded backup file!', 'success');
+        const res = await apiPost('/backup-database', {});
+        systemStorageStatus = res;
+        await exportBackupAction();
+        showToast(`Database backup saved to ${res.path} and a copy downloaded.`, 'success');
+      } catch (err) {
+        showToast('Backup failed: ' + err.message, 'error');
+      }
       updateSystemStorageUI();
     }
 
@@ -3609,93 +3705,34 @@
       applyZoomPreference();
       populateProductCategoryDropdown();
 
-      // Initialize Browser System Database (IndexedDB)
-      await openIndexedDB();
-
-      let dataLoaded = false;
-
-      // 1. Direct Electron IPC disk storage (Zero-lag load directly from %APPDATA% disk file)
-      if (window.electronAPI && typeof window.electronAPI.loadState === 'function') {
-        try {
-          const diskState = await window.electronAPI.loadState();
-          if (diskState && ((diskState.products && diskState.products.length) || (diskState.settings && Object.keys(diskState.settings).length))) {
-            products = diskState.products || [];
-            variants = diskState.variants || [];
-            boxes = diskState.boxes || [];
-            box_items = diskState.box_items || [];
-            inventory_items = diskState.inventory_items || [];
-            sales = diskState.sales || [];
-            activities = diskState.activities || [];
-            if (diskState.settings && Object.keys(diskState.settings).length > 0) {
-              settings = { ...settings, ...diskState.settings };
-            }
-            dataLoaded = true;
-          }
-        } catch (e) {
-          console.warn('Electron IPC loadState error:', e);
-        }
-      }
-
-      // 2. Fetch from Backend API (Primary data synchronization)
+      // Only what startup needs. Lists, sales and reports are fetched by the screen that shows them.
       try {
-        const resp = await fetch('/api/pos/bootstrap');
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.success && res.data) {
-            products = res.data.products || [];
-            variants = res.data.variants || [];
-            boxes = res.data.boxes || [];
-            box_items = res.data.box_items || [];
-            inventory_items = res.data.inventory_items || [];
-            sales = res.data.sales || [];
-            activities = res.data.activities || [];
-            if (res.data.settings && Object.keys(res.data.settings).length > 0) {
-              settings = { ...settings, ...res.data.settings };
-            }
-            isServerConnected = true;
-            dataLoaded = true;
-            updateDbStatus(true);
-          }
+        const res = await api('/bootstrap');
+        boxes = res.boxes || [];
+        knownCategories = res.categories || [];
+        salesCount = res.salesCount || 0;
+        totalPieceCount = res.pieceCount || 0;
+        if (res.settings && Object.keys(res.settings).length > 0) {
+          settings = { ...settings, ...res.settings };
+        }
+        isServerConnected = true;
+        updateDbStatus(true);
+        if (res.quarantined) {
+          showToast(`${res.quarantined} old record(s) referred to deleted items and were set aside. See backups/migration_report.`, 'warning');
         }
       } catch (err) {
-        console.warn('Backend API not responding, using disk/cache data:', err);
-      }
-
-      // 3. Fallback to Browser System Storage (IndexedDB) if server offline
-      if (!dataLoaded) {
-        const idbState = await loadFromIndexedDB('master_state');
-        if (idbState && ((idbState.products && idbState.products.length) || idbState.settings)) {
-          products = idbState.products || [];
-          variants = idbState.variants || [];
-          boxes = idbState.boxes || [];
-          box_items = idbState.box_items || [];
-          inventory_items = idbState.inventory_items || [];
-          sales = idbState.sales || [];
-          activities = idbState.activities || [];
-          if (idbState.settings) settings = { ...settings, ...idbState.settings };
-          dataLoaded = true;
-          showToast('Loaded data from Browser System Storage (IndexedDB)', 'info');
-        } else {
-          // 4. Fallback to localStorage
-          loadFromLocalCache();
-          if (products.length || (settings && (settings.storeName || settings.phone))) {
-            dataLoaded = true;
-          } else {
-            seedDefaultFootwearData();
-          }
+        console.error('Could not load store data:', err);
+        if (err.status !== 503) {
+          showDatabaseBlocked({ error: err.message, recovery: 'Your data has not been changed. Restart the app.' });
         }
+        return;
       }
 
       applySettingsToUI();
       populateSettingsForm();
       updateDashboard();
-      renderProducts();
-      renderInventory();
-      renderQuickCatalog();
       renderBill();
       populateBoxSelect();
-      renderBoxesListView();
-      renderBarcodeLabelsPage();
       setupGlobalKeyShortcuts();
       fetchSystemStorageStatus();
       updateSystemStorageUI();
@@ -3717,6 +3754,8 @@
             showToast(`Downloading update v${data.version}...`, 'info');
           } else if (data && data.status === 'downloaded') {
             showToast(`Update v${data.version} downloaded and ready to install!`, 'success');
+          } else if (data && data.status === 'error' && data.phase === 'download') {
+            showToast(`Update download failed: ${data.error || 'unknown error'}`, 'error');
           }
         });
       }
@@ -3730,153 +3769,24 @@
       badge.style.display = 'none';
     }
 
-    function loadFromLocalCache() {
-      try {
-        products = JSON.parse(localStorage.getItem(PROD_KEY) || '[]');
-        variants = JSON.parse(localStorage.getItem(VAR_KEY) || '[]');
-        boxes = JSON.parse(localStorage.getItem(BOX_KEY) || '[]');
-        box_items = JSON.parse(localStorage.getItem(ITEM_KEY) || '[]');
-        inventory_items = JSON.parse(localStorage.getItem(PIECE_KEY) || '[]');
-        sales = JSON.parse(localStorage.getItem(SALES_KEY) || '[]');
-        activities = JSON.parse(localStorage.getItem(ACT_KEY) || '[]');
-        const savedSet = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
-        if (Object.keys(savedSet).length) settings = { ...settings, ...savedSet };
-      } catch (e) {
-        console.error('Error loading local cache:', e);
-      }
+    // The optional folder the user linked: a one-way export for their own safekeeping, never read back.
+    // Debounced, because building the export reads the whole database.
+    function scheduleLinkedFolderBackup() {
+      if (!customPcDirectoryHandle) return;
+      debounceCall('linkedFolder', () => {
+        writeLinkedFolderBackup().catch(err => console.warn('Could not write to custom PC folder:', err));
+      }, 2000);
     }
 
-    async function saveToLocalCache() {
-      // 0. Save to Persistent Disk via Electron IPC
-      if (window.electronAPI && typeof window.electronAPI.saveState === 'function') {
-        try {
-          const fullPayload = {
-            settings,
-            products,
-            variants,
-            boxes,
-            box_items,
-            inventory_items,
-            sales,
-            activities,
-            saved_at: new Date().toISOString()
-          };
-          window.electronAPI.saveState(fullPayload);
-        } catch (e) {
-          console.warn('IPC saveState err:', e);
-        }
-      }
-
-      // 1. Save to Browser localStorage
-      try {
-        localStorage.setItem(PROD_KEY, JSON.stringify(products));
-        localStorage.setItem(VAR_KEY, JSON.stringify(variants));
-        localStorage.setItem(BOX_KEY, JSON.stringify(boxes));
-        localStorage.setItem(ITEM_KEY, JSON.stringify(box_items));
-        localStorage.setItem(PIECE_KEY, JSON.stringify(inventory_items));
-        localStorage.setItem(SALES_KEY, JSON.stringify(sales));
-        localStorage.setItem(ACT_KEY, JSON.stringify(activities));
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-      } catch (e) {
-        console.warn('localStorage quota warning:', e);
-      }
-
-      const fullPayload = {
-        settings,
-        products,
-        variants,
-        boxes,
-        box_items,
-        inventory_items,
-        sales,
-        activities,
-        saved_at: new Date().toISOString()
-      };
-
-      // 2. Save to Browser Permanent System Storage (IndexedDB)
-      await saveToIndexedDB('master_state', fullPayload);
-
-      // 3. Save to System PC Disk via Backend Server (SQLite & JSON disk file)
-      if (isServerConnected) {
-        try {
-          fetch('/api/pos/save-system-backup', { method: 'POST' })
-            .then(r => r.json())
-            .then(res => {
-              if (res && res.data) {
-                systemStorageStatus = res.data;
-                updateSystemStorageUI();
-              }
-            })
-            .catch(() => { });
-        } catch (e) { }
-      }
-
-      // 4. Save to Custom PC Folder if linked
-      if (customPcDirectoryHandle) {
-        try {
-          const fileHandle = await customPcDirectoryHandle.getFileHandle('maulana_pos_data.json', { create: true });
-          const writable = await fileHandle.createWritable();
-          await writable.write(JSON.stringify(fullPayload, null, 2));
-          await writable.close();
-        } catch (fsErr) {
-          console.warn('Could not write to custom PC folder:', fsErr);
-        }
-      }
-
+    async function writeLinkedFolderBackup() {
+      const resp = await fetch('/api/pos/export-backup');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const fullState = await resp.text();
+      const fileHandle = await customPcDirectoryHandle.getFileHandle('maulana_pos_data.json', { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(fullState);
+      await writable.close();
       updateSystemStorageUI();
-    }
-
-    function seedDefaultFootwearData() {
-      const now = new Date().toISOString();
-      const p1 = { id: 'PROD-001', name: 'Nike Air Max 270', sku: 'NK-270-001', brand: 'Nike', category: 'Sports', cost: 1200, price: 2499, mrp: 2999, low_stock_threshold: 5, created_at: now };
-      const p2 = { id: 'PROD-002', name: 'Campus Classic Runner', sku: 'CAMP-CLS-02', brand: 'Campus', category: 'Sneakers', cost: 700, price: 1399, mrp: 1699, low_stock_threshold: 5, created_at: now };
-      products = [p1, p2];
-
-      const v1 = { id: 'VAR-101', product_id: 'PROD-001', size: '9', color: 'Black', variant_code: 'NIASBLK9' };
-      const v2 = { id: 'VAR-102', product_id: 'PROD-001', size: '9', color: 'White', variant_code: 'NIASWT9' };
-      const v3 = { id: 'VAR-103', product_id: 'PROD-001', size: '9', color: 'Blue', variant_code: 'NIASBLU9' };
-      const v4 = { id: 'VAR-104', product_id: 'PROD-001', size: '9', color: 'Red', variant_code: 'NIASRED9' };
-      const v5 = { id: 'VAR-201', product_id: 'PROD-002', size: '8', color: 'Grey', variant_code: 'CAMSGRY8' };
-      const v6 = { id: 'VAR-202', product_id: 'PROD-002', size: '9', color: 'Grey', variant_code: 'CAMSGRY9' };
-      variants = [v1, v2, v3, v4, v5, v6];
-
-      const b1 = { id: 'BOX-001', box_number: 'BOX-001', barcode: 'BOX-8901001', created_at: now };
-      const b2 = { id: 'BOX-002', box_number: 'BOX-002', barcode: 'BOX-8901002', created_at: now };
-      boxes = [b1, b2];
-
-      box_items = [
-        { id: 'BI-1', box_id: 'BOX-001', variant_id: 'VAR-101', quantity: 4 },
-        { id: 'BI-2', box_id: 'BOX-001', variant_id: 'VAR-102', quantity: 4 },
-        { id: 'BI-3', box_id: 'BOX-001', variant_id: 'VAR-103', quantity: 4 },
-        { id: 'BI-4', box_id: 'BOX-001', variant_id: 'VAR-104', quantity: 4 },
-        { id: 'BI-5', box_id: 'BOX-002', variant_id: 'VAR-201', quantity: 5 },
-        { id: 'BI-6', box_id: 'BOX-002', variant_id: 'VAR-202', quantity: 6 }
-      ];
-
-      inventory_items = [];
-      box_items.forEach(bi => {
-        const v = variants.find(x => x.id === bi.variant_id);
-        if (v) {
-          for (let i = 1; i <= bi.quantity; i++) {
-            const seqStr = String(i).padStart(3, '0');
-            const code = `${v.variant_code}-${seqStr}`;
-            inventory_items.push({
-              id: `PIECE-${v.id}-${bi.box_id}-${i}`,
-              variant_id: v.id,
-              product_id: v.product_id,
-              piece_code: code,
-              barcode: code,
-              box_id: bi.box_id,
-              status: 'In Stock',
-              created_at: now
-            });
-          }
-        }
-      });
-
-      activities = [
-        { id: 'ACT-1', type: 'add', title: 'Nike Air Max 270', size: '-', qty_change: '+16 pairs', time: now, details: 'Initial stock in BOX-001' }
-      ];
     }
 
     // ============================================================
@@ -3889,6 +3799,9 @@
 
       document.querySelectorAll('nav.sidebar-nav button').forEach(b => b.classList.remove('active'));
       if (btnElement) btnElement.classList.add('active');
+
+      // The Reports data is the one large thing the renderer ever holds; let it go on leaving
+      if (pageId !== 'reports') reportData = null;
 
       if (pageId === 'dashboard') updateDashboard();
       if (pageId === 'products') renderProducts();
@@ -3952,30 +3865,11 @@
     }
 
     function getProductTotalStock(productId) {
-      return inventory_items.filter(pi => pi.product_id === productId && pi.status === 'In Stock').length;
+      return stockCache.products[productId] || 0;
     }
 
     function getVariantStock(variantId) {
-      return inventory_items.filter(pi => pi.variant_id === variantId && pi.status === 'In Stock').length;
-    }
-
-    function getProductBoxes(productId) {
-      const boxIds = new Set(inventory_items.filter(pi => pi.product_id === productId && pi.status === 'In Stock').map(pi => pi.box_id));
-      return boxes.filter(b => boxIds.has(b.id));
-    }
-
-    function getBoxContents(boxId) {
-      const piecesInBox = inventory_items.filter(pi => pi.box_id === boxId && pi.status === 'In Stock');
-      const counts = {};
-      piecesInBox.forEach(pi => {
-        counts[pi.variant_id] = (counts[pi.variant_id] || 0) + 1;
-      });
-
-      return Object.keys(counts).map(vId => {
-        const v = variants.find(x => x.id === vId);
-        const p = v ? products.find(x => x.id === v.product_id) : null;
-        return { variant: v, product: p, quantity: counts[vId] };
-      });
+      return stockCache.variants[variantId] || 0;
     }
 
     // Variant Code Generation (e.g. NIASBLK9)
@@ -4014,6 +3908,17 @@
       return map[cStr] || cStr.substring(0, 3).toUpperCase();
     }
 
+    // Colour code printed on barcode labels. Display only: abbreviateColor() builds variant codes, so
+    // its 'WT' for White must stay as it is or new SKUs would change. Other colours fall back to it.
+    const LABEL_COLOUR_CODES = { black: 'BLK', white: 'WHT', navy: 'NVY', 'navy blue': 'NVY', tan: 'TAN', brown: 'BRN', grey: 'GRY', gray: 'GRY', red: 'RED', blue: 'BLU', green: 'GRN', yellow: 'YEL' };
+
+    // Empty when the variant has no colour, so a label never shows a colour it does not have
+    function labelColourCode(colour) {
+      const name = String(colour || '').trim();
+      if (!name) return '';
+      return LABEL_COLOUR_CODES[name.toLowerCase()] || abbreviateColor(name);
+    }
+
     function sanitizeSize(sStr) {
       return String(sStr || '0').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
     }
@@ -4023,7 +3928,8 @@
       let code = base;
       let suffix = 0;
       const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-      while (variants.some(v => v.variant_code === code && v.id !== existingVarId)) {
+      const taken = formVariantCodes || [];
+      while (taken.some(v => v.variant_code === code && v.id !== existingVarId)) {
         code = base + letters[suffix % 26];
         suffix++;
       }
@@ -4049,105 +3955,58 @@
       renderInventory();
     }
 
-    function updateDashboard() {
-      document.getElementById('dProducts').textContent = products.length;
+    let dashboardToken = 0;
+    let dashboardData = null;
 
-      const totalPairs = inventory_items.filter(pi => pi.status === 'In Stock').length;
-      document.getElementById('dStock').textContent = totalPairs;
-
-      // Filter sales based on timeframe
-      const now = new Date();
-      const todayStr = now.toISOString().slice(0, 10);
-      let filteredSales = [];
-
-      if (dashboardTimeframe === 'today') {
-        document.getElementById('dSalesLabel').textContent = "Today's Sales";
-        document.getElementById('dBillsLabel').textContent = "Today's Bills";
-        filteredSales = sales.filter(s => (s.date || '').slice(0, 10) === todayStr);
-      } else if (dashboardTimeframe === 'week') {
-        document.getElementById('dSalesLabel').textContent = "This Week's Sales";
-        document.getElementById('dBillsLabel').textContent = "This Week's Bills";
-        const oneWeekAgo = new Date(now.getTime() - 7 * 86400000).toISOString();
-        filteredSales = sales.filter(s => (s.date || '') >= oneWeekAgo);
-      } else if (dashboardTimeframe === 'month') {
-        document.getElementById('dSalesLabel').textContent = "This Month's Sales";
-        document.getElementById('dBillsLabel').textContent = "This Month's Bills";
-        const monthPrefix = todayStr.slice(0, 7);
-        filteredSales = sales.filter(s => (s.date || '').slice(0, 7) === monthPrefix);
-      } else {
-        document.getElementById('dSalesLabel').textContent = "All-Time Sales";
-        document.getElementById('dBillsLabel').textContent = "All-Time Bills";
-        filteredSales = sales;
+    async function updateDashboard() {
+      if (!isPageActive('dashboard')) return;
+      const token = ++dashboardToken;
+      let d;
+      try {
+        d = await api('/dashboard?' + queryString({ timeframe: dashboardTimeframe }));
+      } catch (err) {
+        console.warn('Dashboard could not load:', err);
+        return;
       }
+      if (token !== dashboardToken) return;
+      dashboardData = d;
+      setWorkingSet({ products: d.products, stock: d.stock, boxCounts: d.boxCounts });
 
-      const rev = filteredSales.reduce((sum, s) => sum + Number(s.grand_total || 0), 0);
-      document.getElementById('dTodaySales').textContent = money(rev);
-      document.getElementById('dTodayBills').textContent = filteredSales.length;
+      document.getElementById('dProducts').textContent = d.productCount;
+      document.getElementById('dStock').textContent = d.stockPairs;
 
-      // Calculate Gross Profit (Revenue minus cost of goods sold)
-      let grossProfit = 0;
-      filteredSales.forEach(s => {
-        (s.items || []).forEach(it => {
-          const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
-          const cost = p ? Number(p.cost || 0) : 0;
-          const qty = it.quantity || 1;
-          const itemAmt = Number(it.amount || 0);
-          if (it.is_return || itemAmt < 0) {
-            grossProfit -= (Math.abs(itemAmt) - (cost * qty));
-          } else {
-            grossProfit += (itemAmt - (cost * qty));
-          }
-        });
-      });
+      const labels = {
+        today: ["Today's Sales", "Today's Bills", "Today's Gross Profit"],
+        week: ["This Week's Sales", "This Week's Bills", "This Week's Profit"],
+        month: ["This Month's Sales", "This Month's Bills", "This Month's Profit"]
+      }[dashboardTimeframe] || ['All-Time Sales', 'All-Time Bills', 'All-Time Gross Profit'];
+      document.getElementById('dSalesLabel').textContent = labels[0];
+      document.getElementById('dBillsLabel').textContent = labels[1];
+      document.getElementById('dTodaySales').textContent = money(d.revenue);
+      document.getElementById('dTodayBills').textContent = d.billCount;
 
       const profitLabelEl = document.getElementById('dProfitLabel');
-      if (profitLabelEl) {
-        if (dashboardTimeframe === 'today') profitLabelEl.textContent = "Today's Gross Profit";
-        else if (dashboardTimeframe === 'week') profitLabelEl.textContent = "This Week's Profit";
-        else if (dashboardTimeframe === 'month') profitLabelEl.textContent = "This Month's Profit";
-        else profitLabelEl.textContent = "All-Time Gross Profit";
-      }
+      if (profitLabelEl) profitLabelEl.textContent = labels[2];
       const profitValEl = document.getElementById('dTodayProfit');
-      if (profitValEl) {
-        profitValEl.textContent = money(Math.max(0, grossProfit));
-      }
+      if (profitValEl) profitValEl.textContent = money(Math.max(0, d.grossProfit));
 
-      // Low stock count
-      const lowStockCount = products.filter(p => {
-        const threshold = Number(p.low_stock_threshold || settings.defaultLowStock || 5);
-        return getProductTotalStock(p.id) <= threshold;
-      }).length;
-      document.getElementById('dLow').textContent = lowStockCount;
-
+      document.getElementById('dLow').textContent = d.lowStockCount;
       const stockValEl = document.getElementById('dStockValue');
-      if (stockValEl) {
-        let totalStockVal = 0;
-        inventory_items.filter(pi => pi.status === 'In Stock').forEach(pi => {
-          const p = products.find(x => x.id === pi.product_id);
-          if (p) totalStockVal += Number(p.price || 0);
-        });
-        stockValEl.textContent = money(totalStockVal);
-      }
+      if (stockValEl) stockValEl.textContent = money(d.stockValue);
 
-      renderDashRecentSales(filteredSales);
+      renderDashRecentSales(d.recentSales);
       renderDashLowStock();
       renderDashRecentProducts();
-      renderDashVisualBars(filteredSales);
+      renderDashVisualBars(d);
     }
 
-    function renderDashVisualBars(salesList) {
+    function renderDashVisualBars(d) {
       const payContainer = document.getElementById('dashPaymentBars');
       const catContainer = document.getElementById('dashCategoryBars');
       if (!payContainer || !catContainer) return;
 
-      const totalRev = salesList.reduce((sum, s) => sum + Number(s.grand_total || 0), 0) || 1;
-
-      // Payment Breakdown
-      const payMap = { Cash: 0, UPI: 0, Card: 0, Other: 0 };
-      salesList.forEach(s => {
-        const m = s.payment_method || 'Cash';
-        payMap[m] = (payMap[m] || 0) + Number(s.grand_total || 0);
-      });
+      const totalRev = d.revenue || 1;
+      const payMap = d.payMap;
 
       payContainer.innerHTML = Object.keys(payMap).map(m => {
         const pct = Math.round((payMap[m] / totalRev) * 100);
@@ -4165,13 +4024,8 @@
       }).join('');
 
       // Category Breakdown from Products
-      const catCounts = {};
-      let totalItemsInStock = 0;
-      products.forEach(p => {
-        const count = getProductTotalStock(p.id);
-        catCounts[p.category] = (catCounts[p.category] || 0) + count;
-        totalItemsInStock += count;
-      });
+      const catCounts = d.catCounts;
+      const totalItemsInStock = d.totalItemsInStock;
 
       catContainer.innerHTML = Object.keys(catCounts).slice(0, 4).map(c => {
         const pct = totalItemsInStock > 0 ? Math.round((catCounts[c] / totalItemsInStock) * 100) : 0;
@@ -4200,7 +4054,7 @@
         <tr>
           <td><b style="color:#09090b; font-size:14px; font-weight:900;">${s.bill_number}</b></td>
           <td><span style="font-weight:700; color:#334155; font-size:12.5px;">${new Date(s.date).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</span></td>
-          <td><span class="badge" style="background:#fef9c3; color:#854d0e; font-weight:800;">${(s.items || []).length} items</span></td>
+          <td><span class="badge" style="background:#fef9c3; color:#854d0e; font-weight:800;">${s.item_count} items</span></td>
           <td><span class="box-tag" style="font-weight:800;">${s.payment_method}</span></td>
           <td class="num-cell"><b style="color:var(--success); font-size:15px; font-weight:900;">${money(s.grand_total)}</b></td>
           <td style="text-align:center;">
@@ -4222,10 +4076,7 @@
     function renderDashLowStock() {
       const container = document.getElementById('dashLowStockTable');
       if (!container) return;
-      const lowItems = products.filter(p => {
-        const thresh = Number(p.low_stock_threshold || settings.defaultLowStock || 5);
-        return getProductTotalStock(p.id) <= thresh;
-      });
+      const lowItems = (dashboardData ? dashboardData.lowProductIds : []).map(id => products.find(p => p.id === id)).filter(Boolean);
 
       if (!lowItems.length) {
         container.innerHTML = `<div style="padding:14px; text-align:center; color:#16a34a; font-weight:800;"><span class="material-symbols-outlined" style="vertical-align:middle; margin-right:4px; font-size:18px;">check_circle</span>All inventory levels healthy!</div>`;
@@ -4254,7 +4105,7 @@
     function renderDashRecentProducts() {
       const container = document.getElementById('dashRecentProductsTable');
       if (!container) return;
-      const recent = products.slice(0, 5);
+      const recent = (dashboardData ? dashboardData.recentProductIds : []).map(id => products.find(p => p.id === id)).filter(Boolean);
       if (!recent.length) {
         container.innerHTML = `<div style="padding:14px; text-align:center;" class="muted">No products created yet.</div>`;
         return;
@@ -4262,13 +4113,12 @@
 
       const rows = recent.map(p => {
         const stock = getProductTotalStock(p.id);
-        const pBoxes = getProductBoxes(p.id);
         return `
           <tr>
             <td><b style="font-size:14px; font-weight:900; color:#09090b;">${p.name}</b></td>
             <td><code>${p.sku}</code></td>
             <td><b style="color:#1e293b; font-size:13px; font-weight:750;">${p.brand}</b></td>
-            <td><span class="box-tag" style="font-weight:800;">${pBoxes.length} boxes</span></td>
+            <td><span class="box-tag" style="font-weight:800;">${boxCountCache[p.id] || 0} boxes</span></td>
             <td class="num-cell"><b style="font-size:14px; font-weight:900; color:#09090b;">${stock}</b> pairs</td>
             <td class="num-cell"><b style="color:var(--primary); font-size:14.5px; font-weight:900;">${money(p.price)}</b></td>
           </tr>
@@ -4295,59 +4145,64 @@
       renderProducts();
     }
 
-    function printBarcodesForProduct(productId) {
-      showPage('barcode_labels', document.querySelectorAll('nav.sidebar-nav button')[4]);
+    async function printBarcodesForProduct(productId) {
       const prodSelect = document.getElementById('lblFilterProduct');
+      showPage('barcode_labels', document.querySelectorAll('nav.sidebar-nav button')[4]);
+      await populateLabelFilterDropdowns();
       if (prodSelect) {
         prodSelect.value = productId;
       }
-      renderBarcodeLabelsPage();
-      selectAllFilteredLabels();
-      handlePrintBarcodesClick();
+      await renderBarcodeLabelsPage();
+      await selectAllFilteredLabels();
+      await handlePrintBarcodesClick();
     }
 
-    function renderProducts() {
-      const container = document.getElementById('productTableContainer');
-      if (!container) return;
-      const rawQuery = (document.getElementById('prodSearchInput') ? document.getElementById('prodSearchInput').value : '').trim();
-      const normQ = normalizeSearchStr(rawQuery);
-      const lowerQ = rawQuery.toLowerCase();
+    // Prints one label per in-stock pair of a single size/colour. An out-of-stock variant still gets
+    // one label, so a damaged tag can be replaced.
+    async function printBarcodesForVariant(variantId) {
+      const data = await api('/pieces-for?' + queryString({ variantId }));
+      addToWorkingSet(data);
+      const v = (data.variants || [])[0];
+      if (!v) return;
+      const inStock = data.inventory_items.filter(pi => pi.status === 'In Stock');
+      const items = inStock.length ? inStock : [{
+        id: `LABEL-${v.id}`,
+        variant_id: v.id,
+        product_id: v.product_id,
+        piece_code: v.variant_code,
+        barcode: v.variant_code
+      }];
+      if (!confirm(`Print ${items.length} label(s) for Size ${v.size} (${v.color}), Barcode ID ${v.barcodeId || 'not assigned'}?`)) return;
 
-      let baseList = products.filter(p => {
-        if (activeProductCategory && p.category !== activeProductCategory) return false;
-        return true;
-      });
-
-      let list = baseList;
-      if (rawQuery) {
-        // Exact unique SKU or Name match isolation
-        if (normQ) {
-          const exactMatches = baseList.filter(p => {
-            const sku = p.sku || '';
-            const name = p.name || '';
-            return (
-              normalizeSearchStr(sku) === normQ ||
-              sku.trim().toLowerCase() === lowerQ ||
-              normalizeSearchStr(name) === normQ ||
-              name.trim().toLowerCase() === lowerQ
-            );
-          });
-          if (exactMatches.length > 0) {
-            list = exactMatches;
-          } else {
-            list = baseList.filter(p => {
-              const pVars = getProductVariants(p.id);
-              const pBoxes = getProductBoxes(p.id);
-              const pPieces = inventory_items.filter(pi => pi.product_id === p.id);
-              const varsStr = pVars.map(v => `${v.variant_code || ''} ${v.size || ''} Sz ${v.size || ''} ${v.color || ''}`).join(' ');
-              const boxesStr = pBoxes.map(b => `${b.box_number || ''} ${b.barcode || ''}`).join(' ');
-              const piecesStr = pPieces.map(pi => `${pi.piece_code || ''} ${pi.barcode || ''}`).join(' ');
-              const searchStr = `${p.name || ''} ${p.brand || ''} ${p.category || ''} ${p.sku || ''} ${varsStr} ${boxesStr} ${piecesStr}`;
-              return smartSearchMatch(searchStr, rawQuery);
-            });
-          }
-        }
+      closeModal('productDetailModal');
+      currentPreviewItems = items;
+      if (settings.barcodePrintMode === 'thermal') {
+        await printThermalBarcodesDirect(items);
+      } else {
+        currentLabelPrintMode = settings.barcodePrintMode || 'thermal';
+        updateLayoutToggleButtons();
+        renderPrintPreviewModal(items);
+        document.getElementById('printPreviewModal').classList.add('active');
       }
+    }
+
+    async function renderProducts(append = false) {
+      const container = document.getElementById('productTableContainer');
+      if (!container || !isPageActive('products')) return;
+      const rawQuery = (document.getElementById('prodSearchInput') ? document.getElementById('prodSearchInput').value : '').trim();
+      const signature = JSON.stringify([rawQuery, activeProductCategory]);
+
+      let data;
+      try {
+        data = await loadListBatch('products', signature, append === true,
+          (offset, limit) => api('/products?' + queryString({ q: rawQuery, category: activeProductCategory, offset, limit })),
+          d => d.products);
+      } catch (err) {
+        container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">Could not load products: ${err.message}</div>`;
+        return;
+      }
+      if (!data) return;
+      const list = listStates.products.items;
 
       if (!list.length) {
         container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">No products found matching your search.</div>`;
@@ -4357,7 +4212,6 @@
       const rows = list.map(p => {
         const stock = getProductTotalStock(p.id);
         const pVars = getProductVariants(p.id);
-        const pBoxes = getProductBoxes(p.id);
         const thresh = Number(p.low_stock_threshold || 5);
         let badgeClass = 'in-stock';
         let badgeText = `${stock} in stock`;
@@ -4375,7 +4229,6 @@
             </td>
             <td><b style="color:#09090b; font-size:13px; font-weight:750;">${p.brand || '-'}</b></td>
             <td><span class="badge" style="background:#fef9c3; color:#854d0e; font-size:11.5px; font-weight:800;">${p.category || '-'}</span></td>
-            <td><code>${p.sku}</code></td>
             <td>
               <div style="display:flex; flex-wrap:wrap; gap:3px;">
                 ${isNonFootwearCategory(p.category) ? '<span class="muted" style="font-size:12px; font-weight:700;">N/A</span>' : pVars.map(v => `<span class="variant-code-badge" title="Size ${v.size} / ${v.color}" style="font-weight:800; font-size:11.5px; color:#09090b;">Sz ${v.size}</span>`).join('')}
@@ -4407,7 +4260,6 @@
               <th>Product Model</th>
               <th>Brand</th>
               <th>Category</th>
-              <th>SKU</th>
               <th>Sizes</th>
               <th class="num-cell">MRP</th>
               <th class="num-cell">Selling Price</th>
@@ -4420,6 +4272,7 @@
           <tbody>${rows}</tbody>
         </table>
       `;
+      appendLoadMore('products', container, () => renderProducts(true));
     }
 
     const PRODUCT_CATEGORIES = [
@@ -4478,20 +4331,7 @@
 
         // Restore default footwear variants if currently empty when creating a new footwear product
         if (isNew && (!formVariants || formVariants.length === 0)) {
-          formVariants = [
-            { id: 'TEMP-VAR-1', size: '7', color: 'Black' },
-            { id: 'TEMP-VAR-2', size: '8', color: 'Black' },
-            { id: 'TEMP-VAR-3', size: '9', color: 'Black' },
-            { id: 'TEMP-VAR-4', size: '10', color: 'Black' }
-          ];
-          formBoxes = [
-            {
-              id: 'TEMP-BOX-1',
-              box_number: 'BOX-001',
-              barcode: 'BOX-' + String(Date.now()).slice(-7),
-              quantities: { 'TEMP-VAR-1': 3, 'TEMP-VAR-2': 4, 'TEMP-VAR-3': 4, 'TEMP-VAR-4': 3 }
-            }
-          ];
+          initDefaultFootwearFormState();
           renderFormVariants();
           renderFormBoxes();
           calculateFormTotals();
@@ -4499,7 +4339,42 @@
       }
     }
 
-    function openAddProductModal() {
+    // Default footwear sizes for a new product; every size starts as Black with 0 quantity in each box
+    const DEFAULT_FOOTWEAR_SIZES = ['5', '6', '7', '8', '9', '10', '11', '12'];
+    const DEFAULT_FOOTWEAR_COLOR = 'Black';
+
+    function initDefaultFootwearFormState() {
+      formVariants = DEFAULT_FOOTWEAR_SIZES.map((size, i) => ({ id: 'TEMP-VAR-' + (i + 1), size, color: DEFAULT_FOOTWEAR_COLOR }));
+      const quantities = {};
+      formVariants.forEach(v => { quantities[v.id] = 0; });
+      formBoxes = [
+        {
+          id: 'TEMP-BOX-1',
+          box_number: 'BOX-001',
+          barcode: 'BOX-' + String(Date.now()).slice(-7),
+          quantities
+        }
+      ];
+    }
+
+    // What the open form needs from the database: every variant code (to keep generated codes unique)
+    // and, when editing, this product's variants and in-stock pairs. Released when the form is saved.
+    let formVariantCodes = null;
+    let formBundle = { variants: [], pieces: [] };
+
+    async function loadFormContext(productId) {
+      formVariantCodes = await api('/variant-codes');
+      if (!productId) {
+        formBundle = { variants: [], pieces: [] };
+        return null;
+      }
+      const bundle = await api('/product-bundle?' + queryString({ id: productId }));
+      mergeStock(bundle);
+      formBundle = { variants: bundle.variants, pieces: bundle.inventory_items };
+      return bundle;
+    }
+
+    async function openAddProductModal() {
       document.getElementById('productForm').reset();
       populateProductCategoryDropdown('Sports');
       document.getElementById('pId').value = '';
@@ -4507,21 +4382,8 @@
       const qtyInput = document.getElementById('pQuantity');
       if (qtyInput) qtyInput.value = 1;
 
-      formVariants = [
-        { id: 'TEMP-VAR-1', size: '7', color: 'Black' },
-        { id: 'TEMP-VAR-2', size: '8', color: 'Black' },
-        { id: 'TEMP-VAR-3', size: '9', color: 'Black' },
-        { id: 'TEMP-VAR-4', size: '10', color: 'Black' }
-      ];
-
-      formBoxes = [
-        {
-          id: 'TEMP-BOX-1',
-          box_number: 'BOX-001',
-          barcode: 'BOX-' + String(Date.now()).slice(-7),
-          quantities: { 'TEMP-VAR-1': 3, 'TEMP-VAR-2': 4, 'TEMP-VAR-3': 4, 'TEMP-VAR-4': 3 }
-        }
-      ];
+      await loadFormContext(null);
+      initDefaultFootwearFormState();
 
       handleProductCategoryChange();
       renderFormVariants();
@@ -4530,8 +4392,15 @@
       document.getElementById('productFormModal').classList.add('active');
     }
 
-    function openEditProductModal(productId) {
-      const p = products.find(x => x.id === productId);
+    async function openEditProductModal(productId) {
+      let bundle;
+      try {
+        bundle = await loadFormContext(productId);
+      } catch (err) {
+        showToast('Could not open this product: ' + err.message, 'error');
+        return;
+      }
+      const p = bundle.products[0];
       if (!p) return;
 
       document.getElementById('pId').value = p.id;
@@ -4552,12 +4421,13 @@
       handleProductCategoryChange();
 
       if (!isNonFootwear) {
-        formVariants = getProductVariants(p.id).map(v => ({ id: v.id, size: v.size, color: v.color, variant_code: v.variant_code }));
-        const prodBoxes = getProductBoxes(p.id);
+        formVariants = formBundle.variants.map(v => ({ id: v.id, size: v.size, color: v.color, variant_code: v.variant_code }));
+        const boxIdsInStock = new Set(formBundle.pieces.map(pi => pi.box_id));
+        const prodBoxes = boxes.filter(b => boxIdsInStock.has(b.id));
         formBoxes = (prodBoxes.length ? prodBoxes : [{ id: 'TEMP-BOX-1', box_number: 'BOX-001', barcode: 'BOX-' + String(Date.now()).slice(-7) }]).map(b => {
           const qtys = {};
           formVariants.forEach(v => {
-            qtys[v.id] = inventory_items.filter(pi => pi.box_id === b.id && pi.variant_id === v.id && pi.status === 'In Stock').length;
+            qtys[v.id] = formBundle.pieces.filter(pi => pi.box_id === b.id && pi.variant_id === v.id).length;
           });
           return { id: b.id, box_number: b.box_number, barcode: b.barcode, quantities: qtys };
         });
@@ -4591,10 +4461,23 @@
         }
       }
 
+      const isDuplicate = formVariants.some(v =>
+        String(v.size || '').trim().toLowerCase() === sz.toLowerCase() &&
+        String(v.color || '').trim().toLowerCase() === cl.toLowerCase());
+      if (isDuplicate) {
+        showToast(`Variant Size ${sz} / ${cl} already exists.`, 'warning');
+        return;
+      }
+
       const pName = document.getElementById('pName').value.trim() || 'Product';
       const code = generateVariantCode(pName, cat, cl, sz);
 
-      formVariants.push({ id: 'TEMP-VAR-' + Date.now() + Math.random().toString(36).slice(2, 5), size: sz, color: cl, variant_code: code });
+      const newVarId = 'TEMP-VAR-' + Date.now() + Math.random().toString(36).slice(2, 5);
+      formVariants.push({ id: newVarId, size: sz, color: cl, variant_code: code });
+      formBoxes.forEach(b => {
+        if (!b.quantities) b.quantities = {};
+        b.quantities[newVarId] = 0;
+      });
       document.getElementById('newVarSize').value = '';
       document.getElementById('newVarColor').value = '';
       renderFormVariants();
@@ -4630,11 +4513,13 @@
 
     function addNewBoxToForm() {
       const nextNum = 'BOX-' + String(formBoxes.length + 1).padStart(3, '0');
+      const quantities = {};
+      formVariants.forEach(v => { quantities[v.id] = 0; });
       formBoxes.push({
         id: 'TEMP-BOX-' + Date.now(),
         box_number: nextNum,
         barcode: 'BOX-' + String(Date.now()).slice(-7),
-        quantities: {}
+        quantities
       });
       renderFormBoxes();
       calculateFormTotals();
@@ -4656,6 +4541,12 @@
       if (b) {
         if (!b.quantities) b.quantities = {};
         b.quantities[varId] = qty;
+        // Update this box's total in place (a full re-render would steal focus from the input)
+        const boxTotalEl = document.getElementById('formBoxTotal-' + boxId);
+        if (boxTotalEl) {
+          const boxTotal = formVariants.reduce((sum, v) => sum + ((b.quantities && b.quantities[v.id]) || 0), 0);
+          boxTotalEl.textContent = `Box Total: ${boxTotal} pairs/units`;
+        }
       }
       calculateFormTotals();
     }
@@ -4685,7 +4576,7 @@
                 <span class="muted" style="font-size:11px; margin-left:8px;">Barcode: <code>${b.barcode}</code></span>
               </div>
               <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:12px; font-weight:800; color:var(--primary);">Box Total: ${boxTotal} pairs/units</span>
+                <span id="formBoxTotal-${b.id}" style="font-size:12px; font-weight:800; color:var(--primary);">Box Total: ${boxTotal} pairs/units</span>
                 ${formBoxes.length > 1 ? `<button type="button" class="btn sm icon-only" style="color:#dc2626;" onclick="removeBoxFromForm('${b.id}')"><span class="material-symbols-outlined" style="font-size:16px;">delete</span></button>` : ''}
               </div>
             </div>
@@ -4729,6 +4620,9 @@
       }
 
       isSaving = true;
+      if (!formVariantCodes) await loadFormContext(id || null);
+      const variants = formBundle.variants;
+      const inventory_items = formBundle.pieces;
       const productId = id || ('PROD-' + String(Date.now()).slice(-6));
       const sku = document.getElementById('pSku').value.trim() || ('SKU-' + String(Date.now()).slice(-5));
       const now = new Date().toISOString();
@@ -4762,7 +4656,8 @@
           product_id: productId,
           size: '-',
           color: '-',
-          variant_code: varCode
+          variant_code: varCode,
+          barcodeId: existingVar ? existingVar.barcodeId : undefined
         }];
 
         const boxId = 'BOX-' + productId;
@@ -4807,16 +4702,32 @@
           const realVarId = v.id.startsWith('TEMP-') ? ('VAR-' + Date.now() + Math.random().toString(36).slice(2, 5)) : v.id;
           varIdMap[v.id] = realVarId;
           const code = v.variant_code || generateVariantCode(name, category, v.color, v.size, realVarId);
+          const savedVariant = variants.find(x => x.id === realVarId);
           mappedVariants.push({
             id: realVarId,
             product_id: productId,
             size: v.size,
             color: v.color,
-            variant_code: code
+            variant_code: code,
+            barcodeId: savedVariant ? savedVariant.barcodeId : undefined
           });
         });
 
         const variantSeqMap = {};
+        // Piece codes/barcodes and ids must stay unique across all pieces (including sold ones)
+        let usedPieces;
+        try {
+          usedPieces = await apiPost('/used-piece-codes', {
+            variantCodes: mappedVariants.map(v => v.variant_code),
+            variantIds: mappedVariants.map(v => v.id)
+          });
+        } catch (err) {
+          showToast(`Product NOT saved — database error: ${err.message}`, 'error');
+          isSaving = false;
+          return;
+        }
+        const usedCodes = new Set(usedPieces.codes);
+        const usedPieceIds = new Set(usedPieces.pieceIds);
         formBoxes.forEach(b => {
           const realBoxId = b.id.startsWith('TEMP-') ? ('BOX-' + Date.now() + Math.random().toString(36).slice(2, 5)) : b.id;
           mappedBoxes.push({
@@ -4838,12 +4749,23 @@
 
             const vObj = mappedVariants.find(x => x.id === realVarId);
             variantSeqMap[realVarId] = variantSeqMap[realVarId] || 0;
-            for (let i = 1; i <= qty; i++) {
-              variantSeqMap[realVarId]++;
-              const seq = String(variantSeqMap[realVarId]).padStart(3, '0');
-              const pCode = `${vObj.variant_code}-${seq}`;
+
+            // Keep existing in-stock pieces (and their printed barcodes); on decrease drop the newest ones
+            const existingPieces = inventory_items.filter(pi => pi.box_id === b.id && pi.variant_id === v.id && pi.status === 'In Stock');
+            existingPieces.slice(0, qty).forEach(pi => mappedPieces.push(pi));
+
+            for (let i = existingPieces.length + 1; i <= qty; i++) {
+              let pCode;
+              do {
+                variantSeqMap[realVarId]++;
+                pCode = `${vObj.variant_code}-${String(variantSeqMap[realVarId]).padStart(3, '0')}`;
+              } while (usedCodes.has(pCode));
+              usedCodes.add(pCode);
+              let n = i;
+              while (usedPieceIds.has(`PIECE-${realVarId}-${realBoxId}-${n}`)) n++;
+              usedPieceIds.add(`PIECE-${realVarId}-${realBoxId}-${n}`);
               mappedPieces.push({
-                id: `PIECE-${realVarId}-${realBoxId}-${i}`,
+                id: `PIECE-${realVarId}-${realBoxId}-${n}`,
                 variant_id: realVarId,
                 product_id: productId,
                 piece_code: pCode,
@@ -4867,43 +4789,19 @@
       };
 
       try {
-        const resp = await fetch('/api/pos/save-product', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) {
-            products = res.data.products;
-            variants = res.data.variants;
-            boxes = res.data.boxes;
-            box_items = res.data.box_items;
-            inventory_items = res.data.inventory_items;
-          }
-        }
+        const res = await apiPost('/save-product', payload);
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('Backend SQLite save error, updating local state:', err);
-        const exIdx = products.findIndex(x => x.id === productId);
-        if (exIdx !== -1) products[exIdx] = prodObj;
-        else products.unshift(prodObj);
-
-        variants = variants.filter(x => x.product_id !== productId).concat(mappedVariants);
-        if (isNonFootwear) {
-          const keepIds = new Set(mappedPieces.map(pi => pi.id));
-          inventory_items = inventory_items.filter(pi => pi.product_id !== productId || pi.status !== 'In Stock' || keepIds.has(pi.id));
-          mappedPieces.forEach(pi => {
-            const idx = inventory_items.findIndex(x => x.id === pi.id);
-            if (idx >= 0) inventory_items[idx] = pi;
-            else inventory_items.push(pi);
-          });
-        } else {
-          inventory_items = inventory_items.filter(x => x.product_id !== productId).concat(mappedPieces);
-        }
+        // The whole save was rolled back: do not report success or change anything on screen
+        console.error('save-product failed:', err);
+        showToast(`Product NOT saved — database error: ${err.message}`, 'error');
+        isSaving = false;
+        return;
       }
 
-      saveToLocalCache();
       closeModal('productFormModal');
+      formVariantCodes = null;
+      formBundle = { variants: [], pieces: [] };
       updateDashboard();
       renderProducts();
       renderInventory();
@@ -4921,25 +4819,13 @@
       }
 
       try {
-        const resp = await fetch(`/api/pos/product/${productId}`, { method: 'DELETE' });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) {
-            products = res.data.products;
-            variants = res.data.variants;
-            boxes = res.data.boxes;
-            box_items = res.data.box_items;
-            inventory_items = res.data.inventory_items;
-          }
-        }
+        const res = await api(`/product/${encodeURIComponent(productId)}`, { method: 'DELETE' });
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('SQLite API error, deleting locally:', err);
-        products = products.filter(x => x.id !== productId);
-        variants = variants.filter(x => x.product_id !== productId);
-        inventory_items = inventory_items.filter(x => x.product_id !== productId);
+        showToast(`Could not delete ${p.name}: ${err.message}`, 'error');
+        return;
       }
 
-      saveToLocalCache();
       updateDashboard();
       renderProducts();
       renderInventory();
@@ -4958,23 +4844,13 @@
       }
 
       try {
-        const resp = await fetch(`/api/pos/inventory-piece/${pieceId}`, { method: 'DELETE' });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) {
-            products = res.data.products;
-            variants = res.data.variants;
-            boxes = res.data.boxes;
-            box_items = res.data.box_items;
-            inventory_items = res.data.inventory_items;
-          }
-        }
+        const res = await api(`/inventory-piece/${encodeURIComponent(pieceId)}`, { method: 'DELETE' });
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('Backend SQLite delete piece error, updating locally:', err);
-        inventory_items = inventory_items.filter(x => x.id !== pieceId);
+        showToast(`Could not delete piece ${pi.piece_code}: ${err.message}`, 'error');
+        return;
       }
 
-      saveToLocalCache();
       updateDashboard();
       renderProducts();
       renderInventory();
@@ -4982,11 +4858,20 @@
       showToast(`Deleted inventory piece ${pi.piece_code}`, 'info');
     }
 
-    function openProductDetailModal(pId) {
-      const p = products.find(x => x.id === pId);
+    async function openProductDetailModal(pId) {
+      let bundle;
+      try {
+        bundle = await api('/product-bundle?' + queryString({ id: pId }));
+      } catch (err) {
+        showToast('Could not open this product: ' + err.message, 'error');
+        return;
+      }
+      mergeStock(bundle);
+      const p = bundle.products[0];
       if (!p) return;
-      const pVars = getProductVariants(p.id);
-      const prodBoxes = getProductBoxes(p.id);
+      const pVars = bundle.variants;
+      const boxIdsInStock = new Set(bundle.inventory_items.map(pi => pi.box_id));
+      const prodBoxes = boxes.filter(b => boxIdsInStock.has(b.id));
       const totalStock = getProductTotalStock(p.id);
 
       const varRows = pVars.map(v => {
@@ -4994,15 +4879,23 @@
         return `
           <tr>
             <td><span class="variant-code-badge">${v.variant_code || '-'}</span></td>
+            <td><code>${v.barcodeId || '-'}</code></td>
             <td>Size <b>${v.size}</b></td>
             <td>${v.color}</td>
             <td class="num-cell"><b>${vStock}</b> pairs</td>
+            <td style="text-align:right;">
+              <button class="btn sm icon-only" title="Print labels for this size/colour" onclick="printBarcodesForVariant('${v.id}')"><span class="material-symbols-outlined" style="font-size:16px; color:var(--accent);">qr_code_2</span></button>
+            </td>
           </tr>
         `;
       }).join('');
 
       const boxCards = prodBoxes.map(b => {
-        const contents = getBoxContents(b.id).filter(c => c.variant && c.variant.product_id === p.id);
+        const counts = {};
+        bundle.inventory_items.filter(pi => pi.box_id === b.id).forEach(pi => {
+          counts[pi.variant_id] = (counts[pi.variant_id] || 0) + 1;
+        });
+        const contents = Object.keys(counts).map(vId => ({ variant: pVars.find(v => v.id === vId), quantity: counts[vId] })).filter(c => c.variant);
         const sum = contents.reduce((s, c) => s + c.quantity, 0);
         return `
           <div style="background:#f8fafc; border:1px solid var(--border-color); border-radius:var(--radius-md); padding:8px 10px; margin-bottom:6px;">
@@ -5031,7 +4924,7 @@
         </div>
         <h4 style="font-size:12px; font-weight:800; color:var(--primary); text-transform:uppercase; margin-bottom:6px;">Variants Stock Breakdown</h4>
         <table style="margin-bottom:12px;">
-          <thead><tr><th>Variant ID</th><th>Size</th><th>Colour</th><th class="num-cell">In Stock</th></tr></thead>
+          <thead><tr><th>Variant ID</th><th>Barcode ID</th><th>Size</th><th>Colour</th><th class="num-cell">In Stock</th><th style="width:44px;"></th></tr></thead>
           <tbody>${varRows}</tbody>
         </table>
         <h4 style="font-size:12px; font-weight:800; color:var(--primary); text-transform:uppercase; margin-bottom:6px;">Physical Box Locations</h4>
@@ -5044,29 +4937,36 @@
     // ============================================================
     // INVENTORY MANAGEMENT (STATS BAR, DIRECT BILL ADD)
     // ============================================================
-    function renderInventory() {
+    async function renderInventory(append = false) {
       const container = document.getElementById('inventoryTable');
-      if (!container) return;
-      const query = (document.getElementById('invSearch').value || '').toLowerCase().trim();
+      if (!container || !isPageActive('inventory')) return;
       const statusFilter = (document.getElementById('invStatusFilter').value || '');
       const catFilter = (document.getElementById('invCatFilter').value || '');
+      const rawQuery = (document.getElementById('invSearch') ? document.getElementById('invSearch').value : '').trim();
+      const signature = JSON.stringify([rawQuery, statusFilter, catFilter]);
 
-      // Update Inventory Summary Badges
-      const totalPairs = inventory_items.length;
-      const inStockPairs = inventory_items.filter(pi => pi.status === 'In Stock').length;
-      const soldPairs = inventory_items.filter(pi => pi.status === 'Sold').length;
-      const lowVariants = variants.filter(v => getVariantStock(v.id) <= 2).length;
+      let data;
+      try {
+        data = await loadListBatch('inventory', signature, append === true,
+          (offset, limit) => api('/pieces?' + queryString({ q: rawQuery, status: statusFilter, category: catFilter, scope: 'inventory', offset, limit })),
+          d => d.inventory_items);
+      } catch (err) {
+        container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">Could not load inventory: ${err.message}</div>`;
+        return;
+      }
+      if (!data) return;
 
-      document.getElementById('invTotalPairs').textContent = totalPairs;
-      document.getElementById('invInStockPairs').textContent = inStockPairs;
-      document.getElementById('invLowStockVariants').textContent = lowVariants;
-      document.getElementById('invSoldPairs').textContent = soldPairs;
+      // These always describe the complete inventory, not the loaded batch
+      document.getElementById('invTotalPairs').textContent = data.counts.total;
+      document.getElementById('invInStockPairs').textContent = data.counts.inStock;
+      document.getElementById('invLowStockVariants').textContent = data.counts.lowVariants;
+      document.getElementById('invSoldPairs').textContent = data.counts.sold;
 
       // Populate Category Filter
       const defaultCategories = ['Sports', 'Sneakers', 'Loafers', 'Formal', 'Casual', 'Boots', 'Sandals', 'Slippers', 'Belts', 'Wallets', 'Socks', 'Shoe Shiners', 'Perfume'];
       const catSelect = document.getElementById('invCatFilter');
       if (catSelect && catSelect.options.length <= 1) {
-        const cats = Array.from(new Set([...defaultCategories, ...products.map(p => p.category).filter(Boolean)])).sort();
+        const cats = Array.from(new Set([...defaultCategories, ...knownCategories])).sort();
         cats.forEach(c => {
           const opt = document.createElement('option');
           opt.value = c;
@@ -5075,52 +4975,7 @@
         });
       }
 
-      const rawQuery = (document.getElementById('invSearch') ? document.getElementById('invSearch').value : '').trim();
-      const normQ = normalizeSearchStr(rawQuery);
-      const lowerQ = rawQuery.toLowerCase();
-
-      let baseList = inventory_items.filter(pi => {
-        if (statusFilter && pi.status !== statusFilter) return false;
-        const p = products.find(x => x.id === pi.product_id) || {};
-        if (catFilter && p.category !== catFilter) return false;
-        return true;
-      });
-
-      let list = baseList;
-      if (rawQuery) {
-        // Exact unique match on piece_code, barcode, SKU, or variant_code
-        if (normQ) {
-          const exactMatches = baseList.filter(pi => {
-            const p = products.find(x => x.id === pi.product_id) || {};
-            const v = variants.find(x => x.id === pi.variant_id) || {};
-            const pc = pi.piece_code || '';
-            const bc = pi.barcode || '';
-            const sku = p.sku || '';
-            const vc = v.variant_code || '';
-            return (
-              normalizeSearchStr(pc) === normQ ||
-              pc.trim().toLowerCase() === lowerQ ||
-              normalizeSearchStr(bc) === normQ ||
-              bc.trim().toLowerCase() === lowerQ ||
-              normalizeSearchStr(sku) === normQ ||
-              sku.trim().toLowerCase() === lowerQ ||
-              normalizeSearchStr(vc) === normQ ||
-              vc.trim().toLowerCase() === lowerQ
-            );
-          });
-          if (exactMatches.length > 0) {
-            list = exactMatches;
-          } else {
-            list = baseList.filter(pi => {
-              const p = products.find(x => x.id === pi.product_id) || {};
-              const v = variants.find(x => x.id === pi.variant_id) || {};
-              const b = boxes.find(x => x.id === pi.box_id) || {};
-              const str = `${pi.piece_code || ''} ${pi.barcode || ''} ${v.variant_code || ''} ${p.name || ''} ${p.sku || ''} ${p.brand || ''} ${p.category || ''} ${v.size || ''} Sz ${v.size || ''} Size ${v.size || ''} ${v.color || ''} ${b.box_number || ''} ${b.barcode || ''} ${p.sku}-${v.color || ''} ${p.sku}${v.color || ''} ${p.sku}-${v.variant_code || ''} ${p.sku}${v.variant_code || ''} ${p.sku}-${v.size || ''} ${p.sku}${v.size || ''}`;
-              return smartSearchMatch(str, rawQuery);
-            });
-          }
-        }
-      }
+      const list = listStates.inventory.items;
 
       if (!list.length) {
         container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">No matching inventory pieces found.</div>`;
@@ -5139,7 +4994,7 @@
             <td><span class="variant-code-badge" style="font-size:12px; font-weight:800;">${v.variant_code || '-'}</span></td>
             <td>
               <div style="font-weight:900; font-size:14px; color:#09090b;">${p.name || 'Shoe'}</div>
-              <div style="font-size:12px; color:#334155; font-weight:700; margin-top:2px;">${p.brand} • SKU: <code>${p.sku}</code></div>
+              <div style="font-size:12px; color:#334155; font-weight:700; margin-top:2px;">${p.brand} • SKU: <code>${p.sku}</code>${v.barcodeId ? ` • Barcode ID: <code>${v.barcodeId}</code>` : ''}</div>
             </td>
             <td><b style="font-size:13.5px; font-weight:900; color:#09090b;">Size ${v.size || '-'}</b></td>
             <td><span style="font-weight:700; color:#1e293b;">${v.color || '-'}</span></td>
@@ -5183,6 +5038,7 @@
           <tbody>${rows}</tbody>
         </table>
       `;
+      appendLoadMore('inventory', container, () => renderInventory(true));
     }
 
     function addPieceDirectToBill(pieceId) {
@@ -5229,6 +5085,13 @@
 
       // If user is editing other inputs (notes, discount, modal inputs), do not intercept regular typing
       if (isInput && !isScanInput) {
+        return;
+      }
+
+      // handleScannerKeyDown already processed this Enter on the focused scan box. Running the lookup
+      // again here would bill a second pair for a variant-level Barcode ID.
+      if (e.defaultPrevented) {
+        globalScannerBuffer = '';
         return;
       }
 
@@ -5352,7 +5215,8 @@
       }
     }
 
-    function acceptPieceAsExchange(piece) {
+    function acceptPieceAsExchange(piece, ctx) {
+      const { products, variants, boxes } = ctx;
       const p = products.find(x => x.id === piece.product_id) || {};
       const v = variants.find(x => x.id === piece.variant_id) || {};
       const b = boxes.find(x => x.id === piece.box_id) || {};
@@ -5375,7 +5239,7 @@
         is_return: true
       });
       showToast(`Accepted ${p.name} (Sz ${v.size}) as EXCHANGE RETURN (-${money(p.price)})`, 'success');
-      focusScanner();
+      keepScannerFocus();
     }
 
     function toggleItemReturnType(index) {
@@ -5389,16 +5253,157 @@
       showToast(`${item.name} converted to ${statusText}`, 'info');
     }
 
-    function addScannedCodeToBill(inputCode) {
-      const scanInput = document.getElementById('scanId');
-      const code = (typeof inputCode === 'string' ? inputCode : (scanInput ? scanInput.value : '')).trim().toLowerCase();
-      if (!code) {
-        showToast('Please scan a barcode or enter code.', 'warning');
+    // A compact label identifies a size/colour, not one physical pair, so the pair is chosen here:
+    // the oldest in-stock pair for a sale, a previously sold pair for an exchange return.
+    function addVariantByBarcodeId(variant, isExch, ctx) {
+      const { products, boxes, inventory_items } = ctx;
+      const p = products.find(x => x.id === variant.product_id) || {};
+      const billedPieceIds = new Set(currentBill.map(it => it.piece_id));
+      const pieces = inventory_items.filter(pi => pi.variant_id === variant.id);
+      const available = pieces.filter(pi => !billedPieceIds.has(pi.id));
+      const inStockPiece = available.find(pi => pi.status === 'In Stock');
+      const soldPiece = available.find(pi => pi.status === 'Sold');
+      const label = `${p.name || 'Item'} (Size ${variant.size})`;
+
+      if (isExch) {
+        if (soldPiece) {
+          acceptPieceAsExchange(soldPiece, ctx);
+        } else {
+          addBillItem({
+            piece_id: null,
+            piece_code: variant.variant_code || 'EXCHANGE',
+            product_id: p.id,
+            variant_id: variant.id,
+            name: p.name,
+            sku: p.sku,
+            brand: p.brand,
+            size: variant.size || '-',
+            color: variant.color || '-',
+            box_number: 'RETURN',
+            mrp: Number(p.mrp || p.price || 0),
+            selling_price: Number(p.price || 0),
+            quantity: 1,
+            discount: 0,
+            is_return: true
+          });
+        }
+        keepScannerFocus();
         return;
       }
 
-      const normCode = code.replace(/[^a-z0-9]/gi, '');
+      if (!inStockPiece) {
+        const anyBilled = pieces.some(pi => billedPieceIds.has(pi.id) && pi.status === 'In Stock');
+        if (anyBilled) {
+          showToast(`All in-stock pairs of ${label} are already in this bill.`, 'warning');
+        } else if (soldPiece) {
+          if (confirm(`All pairs of ${label} are marked as SOLD.\n\nIs the customer bringing this footwear back for an EXCHANGE?`)) {
+            acceptPieceAsExchange(soldPiece, ctx);
+          } else {
+            showToast(`${label} is out of stock.`, 'warning');
+          }
+        } else {
+          showToast(`${label} is OUT OF STOCK.`, 'error');
+        }
+        keepScannerFocus();
+        return;
+      }
+
+      const b = boxes.find(x => x.id === inStockPiece.box_id) || {};
+      addBillItem({
+        piece_id: inStockPiece.id,
+        piece_code: inStockPiece.piece_code,
+        product_id: p.id,
+        variant_id: variant.id,
+        name: p.name,
+        sku: p.sku,
+        brand: p.brand,
+        size: variant.size || '-',
+        color: variant.color || '-',
+        box_number: b.box_number || 'DIRECT',
+        mrp: Number(p.mrp || p.price || 0),
+        selling_price: Number(p.price || 0),
+        quantity: 1,
+        discount: 0,
+        is_return: false
+      });
+      keepScannerFocus();
+    }
+
+    // Identical codes this close together are one scan delivered twice (e.g. a scanner sending two
+    // terminators), not a cashier scanning a second pair.
+    const SCAN_REPEAT_GUARD_MS = 300;
+    let lastScanCode = '';
+    let lastScanTime = 0;
+    let scanChain = Promise.resolve();
+
+    function addScannedCodeToBill(inputCode) {
+      const scanInput = document.getElementById('scanId');
+      const rawText = (typeof inputCode === 'string' ? inputCode : (scanInput ? scanInput.value : '')).trim();
+      const code = rawText.toLowerCase();
+      if (!code) {
+        showToast('Please scan a barcode or enter code.', 'warning');
+        return Promise.resolve();
+      }
+
+      // Cleared now, not after the lookup: the next scan may already be arriving
+      if (scanInput) scanInput.value = '';
+
+      const scanTime = Date.now();
+      if (code === lastScanCode && scanTime - lastScanTime < SCAN_REPEAT_GUARD_MS) {
+        return Promise.resolve();
+      }
+      lastScanCode = code;
+      lastScanTime = scanTime;
+
+      // One at a time and in order, so two quick scans of one label pick two different pairs
       const isExch = (billingScanMode === 'exchange');
+      scanChain = scanChain
+        .then(() => processScan(code, rawText, isExch))
+        .catch(err => {
+          console.error('Scan failed:', err);
+          showToast(`Scan could not be processed: ${err.message}`, 'error');
+          restoreScanText(rawText);
+        });
+      return scanChain;
+    }
+
+    // Focus without selecting: selecting would let the next scan overwrite characters already typed
+    function keepScannerFocus() {
+      const scanInput = document.getElementById('scanId');
+      if (scanInput && document.activeElement !== scanInput) scanInput.focus();
+    }
+
+    function restoreScanText(rawText) {
+      const scanInput = document.getElementById('scanId');
+      if (scanInput && !scanInput.value) {
+        scanInput.value = rawText;
+        scanInput.select();
+      }
+    }
+
+    async function processScan(code, rawText, isExch) {
+      const ctx = await api('/scan?' + queryString({ code }));
+      mergeStock(ctx);
+      const { products, variants, boxes, inventory_items } = ctx;
+      const normCode = code.replace(/[^a-z0-9]/gi, '');
+
+      // 0. Compact Barcode ID, resolved by the database service. A printed piece barcode with exactly
+      // this value has already won; all other legacy lookups below stay as they were.
+      if (ctx.barcode) {
+        if (ctx.barcode.retired) {
+          showToast(`Barcode ID ${ctx.barcode.id} belongs to a product that has been deleted.`, 'error');
+          restoreScanText(rawText);
+          return;
+        }
+        if (ctx.barcode.conflict) {
+          // IDs skip legacy codes when issued, but a SKU typed in later can still equal one
+          showToast(`Code ${normalizeBarcodeId(code)} is both a Barcode ID and the SKU of another product. Add the item from the catalog and change that SKU.`, 'error');
+          restoreScanText(rawText);
+          return;
+        }
+        addVariantByBarcodeId(variants.find(v => v.id === ctx.barcode.variantId), isExch, ctx);
+        return;
+      }
 
       // 1. Search by exact or normalized piece barcode or piece code
       let piece = inventory_items.find(pi => {
@@ -5410,29 +5415,25 @@
       if (piece) {
         if (piece.status === 'Sold') {
           if (isExch) {
-            acceptPieceAsExchange(piece);
-            if (scanInput) scanInput.value = '';
-            focusScanner();
+            acceptPieceAsExchange(piece, ctx);
+            keepScannerFocus();
             return;
           }
           const accept = confirm(`Piece "${piece.piece_code}" was previously SOLD.\n\nIs the customer bringing this footwear back for an EXCHANGE?`);
           if (accept) {
-            acceptPieceAsExchange(piece);
-            if (scanInput) scanInput.value = '';
-            focusScanner();
+            acceptPieceAsExchange(piece, ctx);
+            keepScannerFocus();
             return;
           }
           showToast(`Piece ${piece.piece_code} is already marked as SOLD.`, 'warning');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
 
         const alreadyInBill = currentBill.some(it => it.piece_id === piece.id);
         if (alreadyInBill) {
           showToast(`Piece ${piece.piece_code} is already in the current bill.`, 'warning');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
 
@@ -5458,8 +5459,7 @@
           is_return: isExch
         });
 
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5473,8 +5473,7 @@
         let availablePiece = inventory_items.find(pi => pi.variant_id === variant.id && (isExch ? true : pi.status === 'In Stock') && !currentBill.some(bi => bi.piece_id === pi.id));
         if (!availablePiece && !isExch) {
           showToast(`Variant ${variant.variant_code} (Size ${variant.size}) is OUT OF STOCK.`, 'error');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
 
@@ -5499,8 +5498,7 @@
           is_return: isExch
         });
 
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5515,8 +5513,7 @@
         const availableInBox = inventory_items.filter(pi => pi.box_id === targetBox.id && pi.status === 'In Stock' && !currentBill.some(bi => bi.piece_id === pi.id));
         if (!availableInBox.length) {
           showToast(`Box ${targetBox.box_number} has no remaining in-stock footwear.`, 'warning');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
 
@@ -5546,8 +5543,7 @@
 
         renderBill();
         showToast(`Added ${addedCount} footwear pairs from ${targetBox.box_number} to bill`, 'success');
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5562,8 +5558,7 @@
         let availablePiece = inventory_items.find(pi => pi.product_id === p.id && (isExch ? true : pi.status === 'In Stock') && !currentBill.some(bi => bi.piece_id === pi.id));
         if (!availablePiece && !isExch) {
           showToast(`Product "${p.name}" has no available in-stock pairs.`, 'error');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
         const v = availablePiece ? (variants.find(x => x.id === availablePiece.variant_id) || {}) : (variants.find(x => x.product_id === p.id) || {});
@@ -5587,8 +5582,7 @@
           is_return: isExch
         });
 
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5626,8 +5620,7 @@
           is_return: isExch
         });
 
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5654,8 +5647,7 @@
           discount: 0,
           is_return: isExch
         });
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
@@ -5664,8 +5656,7 @@
         let availablePiece = inventory_items.find(pi => pi.product_id === matchP.id && (isExch ? true : pi.status === 'In Stock') && !currentBill.some(bi => bi.piece_id === pi.id));
         if (!availablePiece && !isExch) {
           showToast(`Product "${matchP.name}" has no available in-stock pairs.`, 'error');
-          if (scanInput) scanInput.value = '';
-          focusScanner();
+          keepScannerFocus();
           return;
         }
         const v = availablePiece ? (variants.find(x => x.id === availablePiece.variant_id) || {}) : (variants.find(x => x.product_id === matchP.id) || {});
@@ -5689,13 +5680,12 @@
           is_return: isExch
         });
 
-        if (scanInput) scanInput.value = '';
-        focusScanner();
+        keepScannerFocus();
         return;
       }
 
       showToast('Product not found for scanned code / SKU.', 'error');
-      if (scanInput) scanInput.select();
+      restoreScanText(rawText);
     }
 
     function openManualBillModal(isFresh = false) {
@@ -6079,7 +6069,7 @@
       const dateNow = new Date();
       const dateStr = dateNow.toISOString();
       const datePart = dateNow.toISOString().slice(0, 10).replace(/-/g, '');
-      const billCount = sales.length + 1;
+      const billCount = salesCount + 1;
       const billNumber = `${String(billCount).padStart(3, '0')}`;
 
       const saleId = 'SALE-' + Date.now();
@@ -6130,40 +6120,20 @@
       });
 
       try {
-        const resp = await fetch('/api/pos/complete-sale', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sale: saleRecord,
-            items: saleItems,
-            soldPieceIds,
-            returnedPieceIds
-          })
+        const res = await apiPost('/complete-sale', {
+          sale: saleRecord,
+          items: saleItems,
+          soldPieceIds,
+          returnedPieceIds
         });
-
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) {
-            sales = res.data.sales;
-            inventory_items = res.data.inventory_items;
-            activities = res.data.activities;
-          }
-        }
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('Backend SQLite sale error, recording locally:', err);
-        saleRecord.items = saleItems;
-        sales.unshift(saleRecord);
-        soldPieceIds.forEach(pId => {
-          const p = inventory_items.find(x => x.id === pId);
-          if (p) p.status = 'Sold';
-        });
-        returnedPieceIds.forEach(rId => {
-          const p = inventory_items.find(x => x.id === rId);
-          if (p) p.status = 'In Stock';
-        });
+        // The whole sale was rolled back: the bill stays on screen and nothing is printed
+        console.error('complete-sale failed:', err);
+        showToast(`Bill NOT saved: ${err.message}`, 'error');
+        focusScanner();
+        return;
       }
-
-      saveToLocalCache();
 
       // Save reference to this completed sale for safe reprinting without recreating sales or deducting stock
       lastCompletedSale = saleRecord;
@@ -6174,8 +6144,6 @@
       setBillingScanMode(false);
       document.getElementById('overallDiscountInput').value = 0;
       renderBill();
-      updateDashboard();
-      renderInventory();
       renderQuickCatalog();
       focusScanner();
 
@@ -6191,6 +6159,7 @@
     function renderReceipt(sale, items) {
       const container = document.getElementById('printableReceiptArea');
       if (!container) return;
+      const products = receiptProducts;
 
       const is58 = settings.receiptWidth === '58mm';
       const widthClass = is58 ? 'w-58mm' : 'w-80mm';
@@ -6364,9 +6333,17 @@
   }
 
     // DIRECT RECEIPT PRINTING (RETSOL RTP82) & STRICT PRINT ISOLATION TRIGGERS
+    let receiptProducts = [];
+
     async function printBillDirect(sale, items) {
       if (!sale) return;
       const printerName = settings.receiptPrinterName || 'RETSOL RTP82';
+      // The receipt shows each item's current SKU, looked up by product
+      try {
+        receiptProducts = (await api('/sale?' + queryString({ id: sale.id }))).products || [];
+      } catch (err) {
+        receiptProducts = [];
+      }
       renderReceipt(sale, items);
 
       if (window.electronAPI && typeof window.electronAPI.printReceipt === 'function') {
@@ -6410,10 +6387,12 @@
 
     function buildReceiptDocumentHtml(bodyHtml, paperWidth) {
       const is58 = (paperWidth || (typeof settings !== 'undefined' && settings.receiptWidth) || (bodyHtml && bodyHtml.includes('w-58mm'))) === '58mm';
-      const widthVal = is58 ? '58mm' : '80mm';
-      const containerMaxWidth = is58 ? '50mm' : '72mm';
+      // Page = printable width of the roll (RTP82 driver form "80(72.1) x 297 mm"; 58mm rolls print 48mm).
+      // Keep in sync with RECEIPT_*_PRINTABLE_MM in server/thermalPrinter.cjs.
+      const widthVal = is58 ? '48mm' : '72.1mm';
+      const containerMaxWidth = '100%';
       const heightVal = '297mm';
-      const containerPadding = is58 ? '1mm 1.5mm 3mm 1.5mm' : '1mm 1.5mm 3mm 1.5mm';
+      const containerPadding = '1mm 1mm 3mm 1mm';
       return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -6458,14 +6437,14 @@
     }
     .receipt-container.w-58mm {
       width: 100%;
-      max-width: 50mm;
-      padding: 1mm 1.5mm 3mm 1.5mm;
+      max-width: 100%;
+      padding: ${containerPadding};
       font-size: 7pt;
     }
     .receipt-container.w-80mm {
       width: 100%;
-      max-width: 72mm;
-      padding: 1mm 1.5mm 3mm 1.5mm;
+      max-width: 100%;
+      padding: ${containerPadding};
       font-size: 8pt;
     }
     .receipt-watermark {
@@ -6547,13 +6526,16 @@
     .receipt-table th {
       border-bottom: 1px dashed #000000;
       padding: 2px 1px 3px 1px;
-      font-size: ${is58 ? '7pt' : '7.5pt'};
+      font-size: ${is58 ? '6.5pt' : '7.5pt'};
       font-weight: 700;
       text-align: left;
       color: #000000;
       text-transform: uppercase;
-      letter-spacing: 0.3px;
+      letter-spacing: ${is58 ? '0' : '0.3px'};
     }
+    .receipt-table th.col-qty { text-align: center; }
+    .receipt-table th.col-price,
+    .receipt-table th.col-amount { text-align: right; }
     .receipt-table td {
       padding: 2px 1px;
       font-size: ${is58 ? '7pt' : '8pt'};
@@ -6563,10 +6545,10 @@
       word-wrap: break-word;
       overflow-wrap: break-word;
     }
-    .col-item { width: 48%; text-align: left; }
+    .col-item { width: ${is58 ? '42%' : '48%'}; text-align: left; }
     .col-qty { text-align: center; width: 12%; white-space: nowrap; font-weight: 600; }
-    .col-price { text-align: right; width: 18%; white-space: nowrap; }
-    .col-amount { text-align: right; width: 22%; font-weight: 700; white-space: nowrap; }
+    .col-price { text-align: right; width: ${is58 ? '22%' : '18%'}; white-space: nowrap; }
+    .col-amount { text-align: right; width: ${is58 ? '24%' : '22%'}; font-weight: 700; white-space: nowrap; }
     .item-name {
       font-size: ${is58 ? '7.5pt' : '8pt'};
       font-weight: 700;
@@ -6708,6 +6690,12 @@ ${bodyHtml}
     }
 
     function printBoxBarcodeTag() {
+      const boxSvg = document.getElementById('boxSvg');
+      const shownCode = document.getElementById('boxBarcodeCode').textContent;
+      if (!shownCode || !boxSvg || boxSvg.getAttribute('data-rendered-barcode') !== shownCode) {
+        showToast('Box barcode could not be generated. Tag was not printed.', 'error');
+        return;
+      }
       document.body.className = 'printing-box-tag';
       window.print();
     }
@@ -6736,82 +6724,69 @@ ${bodyHtml}
       renderSalesHistory();
     }
 
-    function renderSalesHistory() {
+    let salesHistoryPage = 1;
+    let salesHistoryToken = 0;
+    let salesHistorySignature = null;
+
+    function renderSalesPager(container, data) {
+      const pager = document.createElement('div');
+      pager.id = 'salesPager';
+      pager.style.cssText = 'display:flex; justify-content:center; align-items:center; gap:12px; padding:12px; font-size:13px; font-weight:700;';
+      const prev = document.createElement('button');
+      prev.className = 'btn sm';
+      prev.type = 'button';
+      prev.textContent = 'Previous';
+      prev.disabled = data.page <= 1;
+      prev.onclick = () => { salesHistoryPage = data.page - 1; renderSalesHistory(true); };
+      const label = document.createElement('span');
+      label.id = 'salesPagerLabel';
+      label.textContent = `Page ${data.page} of ${data.pageCount} (${data.total} bills)`;
+      const next = document.createElement('button');
+      next.className = 'btn sm';
+      next.type = 'button';
+      next.textContent = 'Next';
+      next.disabled = data.page >= data.pageCount;
+      next.onclick = () => { salesHistoryPage = data.page + 1; renderSalesHistory(true); };
+      pager.append(prev, label, next);
+      container.appendChild(pager);
+    }
+
+    async function renderSalesHistory(keepPage = false) {
       const container = document.getElementById('salesHistoryTableContainer');
-      if (!container) return;
+      if (!container || !isPageActive('sales_history')) return;
       const rawQuery = (document.getElementById('salesSearchInput') ? document.getElementById('salesSearchInput').value : '').trim();
-      const normQ = normalizeSearchStr(rawQuery);
-      const lowerQ = rawQuery.toLowerCase();
       const customDate = document.getElementById('salesDateFilter').value;
       const payFilter = document.getElementById('salesPaymentFilter').value;
 
-      const now = new Date();
-      const todayStr = now.toISOString().slice(0, 10);
-      const yesterdayStr = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
-      const weekAgoStr = new Date(now.getTime() - 7 * 86400000).toISOString();
-      const monthPrefix = todayStr.slice(0, 7);
+      const signature = JSON.stringify([rawQuery, customDate, payFilter, salesDatePreset]);
+      if (signature !== salesHistorySignature) salesHistoryPage = 1;
+      else if (keepPage !== true && keepPage !== 'stay') salesHistoryPage = 1;
+      salesHistorySignature = signature;
 
-      let list = [];
-
-      // Check if query uniquely matches an exact bill number
-      if (rawQuery && normQ) {
-        const exactBillMatches = sales.filter(s => {
-          const bn = s.bill_number || '';
-          return normalizeSearchStr(bn) === normQ || bn.trim().toLowerCase() === lowerQ;
-        });
-        if (exactBillMatches.length > 0) {
-          list = exactBillMatches;
-          if (customDate) list = list.filter(s => (s.date || '').slice(0, 10) === customDate);
-          if (payFilter) list = list.filter(s => s.payment_method === payFilter);
-        }
+      const token = ++salesHistoryToken;
+      let data;
+      try {
+        data = await api('/sales?' + queryString({ q: rawQuery, date: customDate, payment: payFilter, preset: salesDatePreset, page: salesHistoryPage }));
+      } catch (err) {
+        container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">Could not load bills: ${err.message}</div>`;
+        return;
       }
-
-      if (!rawQuery || list.length === 0) {
-        list = sales.filter(s => {
-          if (customDate && (s.date || '').slice(0, 10) !== customDate) return false;
-          if (!customDate && !rawQuery) {
-            if (salesDatePreset === 'today' && (s.date || '').slice(0, 10) !== todayStr) return false;
-            if (salesDatePreset === 'yesterday' && (s.date || '').slice(0, 10) !== yesterdayStr) return false;
-            if (salesDatePreset === 'week' && (s.date || '') < weekAgoStr) return false;
-            if (salesDatePreset === 'month' && (s.date || '').slice(0, 7) !== monthPrefix) return false;
-          }
-
-          if (payFilter && s.payment_method !== payFilter) return false;
-
-          if (rawQuery) {
-            const bn = s.bill_number || '';
-            const normBn = normalizeSearchStr(bn);
-            const lowerBn = bn.toLowerCase();
-
-            // 1. Partial/incremental match on bill number (e.g. "MSC 0" matches "MSC 00010" and "msc00010")
-            if (normQ && normBn.includes(normQ)) return true;
-            if (lowerBn.includes(lowerQ)) return true;
-
-            // 2. Search across items, cashier notes, payment method
-            const itemsStr = (s.items || []).map(it => {
-              const v = variants.find(x => x.id === it.variant_id) || {};
-              const p = products.find(x => x.id === v.product_id) || products.find(x => x.name === it.product_name_snapshot) || {};
-              const itemSku = it.sku || p.sku || '';
-              const itemCode = it.piece_code || '';
-              const vCode = v.variant_code || '';
-              return `${it.product_name_snapshot || ''} ${itemSku} ${itemCode} ${vCode} ${it.size_snapshot || ''} ${it.colour_snapshot || ''} ${p.brand || ''} ${p.category || ''}`;
-            }).join(' ');
-
-            const fullStr = `${s.payment_method || ''} ${s.cashier_notes || ''} ${itemsStr}`;
-            if (smartSearchMatch(fullStr, rawQuery)) return true;
-
-            return false;
-          }
-          return true;
-        });
+      if (token !== salesHistoryToken) return;
+      // A page can become empty when its last bill is deleted
+      if (!data.bills.length && data.total > 0 && data.page > 1) {
+        salesHistoryPage = data.pageCount;
+        renderSalesHistory(true);
+        return;
       }
+      const list = data.bills;
 
-      // Update Summary Bar
-      const totalRev = list.reduce((sum, s) => sum + Number(s.grand_total || 0), 0);
+      // Update Summary Bar. These cover every bill matching the filters, not just this page.
       const countEl = document.getElementById('salesSummaryCount');
       const revEl = document.getElementById('salesSummaryRevenue');
-      if (countEl) countEl.textContent = `Showing ${list.length} invoices`;
-      if (revEl) revEl.textContent = `Filtered Turnover: ${money(totalRev)}`;
+      const firstShown = data.total ? (data.page - 1) * data.pageSize + 1 : 0;
+      const lastShown = (data.page - 1) * data.pageSize + list.length;
+      if (countEl) countEl.textContent = `Showing ${firstShown}–${lastShown} of ${data.total} invoices`;
+      if (revEl) revEl.textContent = `Filtered Turnover: ${money(data.turnover)}`;
 
       if (!list.length) {
         container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">No sales invoices found matching your filters.</div>`;
@@ -6819,8 +6794,8 @@ ${bodyHtml}
       }
 
       const rows = list.map(s => {
-        const count = (s.items || []).length;
-        const hasExchange = (s.items || []).some(it => it.is_return || it.amount < 0);
+        const count = s.item_count;
+        const hasExchange = s.has_exchange;
         const dateObj = new Date(s.date);
         return `
           <tr>
@@ -6851,10 +6826,20 @@ ${bodyHtml}
           <tbody>${rows}</tbody>
         </table>
       `;
+      renderSalesPager(container, data);
     }
 
-    function viewBillDetails(saleId) {
-      const sale = sales.find(s => s.id === saleId);
+    async function fetchSale(saleId) {
+      try {
+        return (await api('/sale?' + queryString({ id: saleId }))).sale;
+      } catch (err) {
+        showToast('Could not open this bill: ' + err.message, 'error');
+        return null;
+      }
+    }
+
+    async function viewBillDetails(saleId) {
+      const sale = await fetchSale(saleId);
       if (!sale) return;
 
       document.getElementById('viewBillTitle').innerHTML = `<span class="material-symbols-outlined" style="color:var(--primary)">receipt_long</span> Bill #${sale.bill_number}`;
@@ -6902,7 +6887,7 @@ ${bodyHtml}
     }
 
     async function reprintReceipt(saleId) {
-      const sale = sales.find(s => s.id === saleId);
+      const sale = await fetchSale(saleId);
       if (!sale) return;
       closeModal('viewBillModal');
       lastCompletedSale = sale;
@@ -6912,7 +6897,7 @@ ${bodyHtml}
     }
 
     async function cancelSaleAction(saleId) {
-      const sale = sales.find(s => s.id === saleId);
+      const sale = await fetchSale(saleId);
       if (!sale) return;
 
       if (!confirm(`Are you sure you want to delete bill #${sale.bill_number}? All sold footwear pieces will be returned to 'In Stock' inventory.`)) {
@@ -6920,45 +6905,31 @@ ${bodyHtml}
       }
 
       try {
-        let resp = await fetch(`/api/pos/sale/${saleId}`, { method: 'DELETE' });
-        if (!resp.ok) {
-          resp = await fetch('/api/pos/cancel-sale', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ saleId })
-          });
-        }
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) {
-            sales = res.data.sales;
-            inventory_items = res.data.inventory_items;
-            activities = res.data.activities;
-          }
-        }
+        const res = await api(`/sale/${encodeURIComponent(saleId)}`, { method: 'DELETE' });
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('Backend SQLite delete sale error, updating locally:', err);
-        (sale.items || []).forEach(it => {
-          if (it.piece_id) {
-            const pi = inventory_items.find(x => x.id === it.piece_id);
-            if (pi) pi.status = 'In Stock';
-          }
-        });
-        sales = sales.filter(s => s.id !== saleId);
+        showToast(`Could not delete bill #${sale.bill_number}: ${err.message}`, 'error');
+        return;
       }
 
-      saveToLocalCache();
       closeModal('viewBillModal');
       updateDashboard();
       renderInventory();
-      renderSalesHistory();
+      renderSalesHistory('stay');
       renderQuickCatalog();
       showToast(`Bill #${sale.bill_number} deleted and items returned to stock.`, 'info');
     }
 
     const deleteSaleAction = cancelSaleAction;
 
-    function exportSalesToCSV() {
+    async function exportSalesToCSV() {
+      let sales;
+      try {
+        sales = (await api('/export-backup')).sales || [];
+      } catch (err) {
+        showToast('Could not export sales: ' + err.message, 'error');
+        return;
+      }
       if (!sales.length) {
         showToast('No sales data to export.', 'warning');
         return;
@@ -6991,7 +6962,45 @@ ${bodyHtml}
       renderReports();
     }
 
-    function renderReports() {
+    let reportData = null;
+    let reportToken = 0;
+
+    // Same answer as products.find(x => x.name matches || x.id === it.product_id), without the scan
+    function reportProductFor(it) {
+      const nameIdx = reportData.firstByLowerName.get((it.product_name_snapshot || '').toLowerCase());
+      const idIdx = it.product_id === undefined || it.product_id === null ? undefined : reportData.positionById.get(it.product_id);
+      if (nameIdx === undefined && idIdx === undefined) return undefined;
+      return reportData.products[Math.min(nameIdx === undefined ? Infinity : nameIdx, idIdx === undefined ? Infinity : idIdx)];
+    }
+
+    async function renderReports() {
+      if (!isPageActive('reports')) return;
+      if (!reportData) {
+        const token = ++reportToken;
+        let data;
+        try {
+          data = await api('/report-dataset');
+        } catch (err) {
+          showToast('Could not load reports: ' + err.message, 'error');
+          return;
+        }
+        if (token !== reportToken || !isPageActive('reports')) return;
+        data.firstByLowerName = new Map();
+        data.positionById = new Map();
+        data.productById = new Map();
+        data.products.forEach((p, i) => {
+          data.positionById.set(p.id, i);
+          data.productById.set(p.id, p);
+          const key = (p.name || '').toLowerCase();
+          if (!data.firstByLowerName.has(key)) data.firstByLowerName.set(key, i);
+        });
+        reportData = data;
+      }
+      renderReportsView();
+    }
+
+    function renderReportsView() {
+      const { products, sales } = reportData;
       // 1. Populate Category Filter Dropdown if not populated
       const defaultCategories = ['Sports', 'Sneakers', 'Loafers', 'Formal', 'Casual', 'Boots', 'Sandals', 'Slippers', 'Belts', 'Wallets', 'Socks', 'Shoe Shiners', 'Perfume'];
       const catSelect = document.getElementById('repCategoryFilter');
@@ -7028,7 +7037,7 @@ ${bodyHtml}
       if (reportsCategoryFilter) {
         filteredSales = filteredSales.filter(s => {
           return (s.items || []).some(it => {
-            const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
+            const p = reportProductFor(it);
             return p && p.category === reportsCategoryFilter;
           });
         });
@@ -7043,10 +7052,10 @@ ${bodyHtml}
         totalTurnover += Number(s.grand_total || 0);
         (s.items || []).forEach(it => {
           if (reportsCategoryFilter) {
-            const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
+            const p = reportProductFor(it);
             if (!p || p.category !== reportsCategoryFilter) return;
           }
-          const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
+          const p = reportProductFor(it);
           const cost = p ? Number(p.cost || 0) : 0;
           const qty = it.quantity || 1;
           const itemAmt = Number(it.amount || 0);
@@ -7060,14 +7069,14 @@ ${bodyHtml}
         });
       });
 
-      const inStockPairs = inventory_items.filter(pi => {
-        if (pi.status !== 'In Stock') return false;
+      let inStockPairs = 0;
+      Object.keys(reportData.stock.products).forEach(productId => {
         if (reportsCategoryFilter) {
-          const p = products.find(x => x.id === pi.product_id);
-          return p && p.category === reportsCategoryFilter;
+          const p = reportData.productById.get(productId);
+          if (!p || p.category !== reportsCategoryFilter) return;
         }
-        return true;
-      }).length;
+        inStockPairs += reportData.stock.products[productId];
+      });
 
       document.getElementById('repTurnover').textContent = money(totalTurnover);
       document.getElementById('repGrossProfit').textContent = money(Math.max(0, totalGrossProfit));
@@ -7195,7 +7204,7 @@ ${bodyHtml}
         (s.items || []).forEach(it => {
           if (it.is_return || it.amount < 0) return;
           const name = it.product_name_snapshot;
-          const p = products.find(x => x.name.toLowerCase() === name.toLowerCase() || x.id === it.product_id) || {};
+          const p = reportProductFor(it) || {};
           if (reportsCategoryFilter && p.category && p.category !== reportsCategoryFilter) return;
 
           if (!modelMap[name]) {
@@ -7271,7 +7280,7 @@ ${bodyHtml}
         (s.items || []).forEach(it => {
           if (it.is_return || it.amount < 0) return;
           if (reportsCategoryFilter) {
-            const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
+            const p = reportProductFor(it);
             if (!p || p.category !== reportsCategoryFilter) return;
           }
           const sz = it.size_snapshot || 'Unknown';
@@ -7317,7 +7326,7 @@ ${bodyHtml}
       salesList.forEach(s => {
         (s.items || []).forEach(it => {
           if (it.is_return || it.amount < 0) return;
-          const p = products.find(x => x.name.toLowerCase() === (it.product_name_snapshot || '').toLowerCase() || x.id === it.product_id);
+          const p = reportProductFor(it);
           const cat = (p && p.category) ? p.category : 'Casual';
           if (!catMap[cat]) catMap[cat] = { name: cat, pairs: 0, revenue: 0 };
           catMap[cat].pairs += (it.quantity || 1);
@@ -7352,34 +7361,43 @@ ${bodyHtml}
 
       const now = new Date();
 
+      const { products, variants, sales } = reportData;
+      const periodSaleIds = new Set(periodSales.map(s => s.id));
+
+      // An item counts for a variant if it records that variant, or the same product name and size.
+      // Indexed once, so this stays linear in the number of sale items rather than variants x items.
+      const soldByVariantId = new Map();
+      const soldByNameSize = new Map();
+      const addSold = (map, key, entry) => {
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(entry);
+      };
+      sales.forEach(s => {
+        (s.items || []).forEach(it => {
+          if (it.is_return || !(it.amount > 0)) return;
+          const entry = { saleId: s.id, date: s.date, qty: it.quantity || 1 };
+          if (it.variant_id) addSold(soldByVariantId, it.variant_id, entry);
+          addSold(soldByNameSize, `${it.product_name_snapshot}\u0000${String(it.size_snapshot)}`, entry);
+        });
+      });
+
       const stats = variants.map(v => {
         const p = products.find(x => x.id === v.product_id) || {};
         if (reportsCategoryFilter && p.category && p.category !== reportsCategoryFilter) return null;
 
-        const currentStock = inventory_items.filter(pi => pi.variant_id === v.id && pi.status === 'In Stock').length;
+        const currentStock = reportData.stock.variants[v.id] || 0;
 
-        // Sales in current filtered period
+        const entries = new Set([
+          ...(soldByVariantId.get(v.id) || []),
+          ...(soldByNameSize.get(`${p.name}\u0000${String(v.size)}`) || [])
+        ]);
         let periodSold = 0;
-        periodSales.forEach(s => {
-          (s.items || []).forEach(it => {
-            const isMatch = (it.variant_id && it.variant_id === v.id) || (it.product_name_snapshot === p.name && String(it.size_snapshot) === String(v.size));
-            if (isMatch && !it.is_return && it.amount > 0) {
-              periodSold += (it.quantity || 1);
-            }
-          });
-        });
-
-        // Historical sales across all time to find last sold date
         let totalSoldEver = 0;
         let latestSoldDate = null;
-        sales.forEach(s => {
-          (s.items || []).forEach(it => {
-            const isMatch = (it.variant_id && it.variant_id === v.id) || (it.product_name_snapshot === p.name && String(it.size_snapshot) === String(v.size));
-            if (isMatch && !it.is_return && it.amount > 0) {
-              totalSoldEver += (it.quantity || 1);
-              if (!latestSoldDate || s.date > latestSoldDate) latestSoldDate = s.date;
-            }
-          });
+        entries.forEach(e => {
+          totalSoldEver += e.qty;
+          if (periodSaleIds.has(e.saleId)) periodSold += e.qty;
+          if (!latestSoldDate || e.date > latestSoldDate) latestSoldDate = e.date;
         });
 
         const addedDate = p.created_at || v.created_at || '2026-08-01';
@@ -7476,7 +7494,7 @@ ${bodyHtml}
     // ============================================================
     // PHYSICAL BOXES MANAGEMENT & QUICK CREATOR
     // ============================================================
-    function renderBoxesListView() {
+    async function renderBoxesListView() {
       const container = document.getElementById('boxCardsList');
       const countEl = document.getElementById('boxListCount');
       if (!container) return;
@@ -7488,9 +7506,15 @@ ${bodyHtml}
         return;
       }
 
+      let pairCounts = {};
+      try {
+        pairCounts = (await api('/boxes-summary')).counts;
+      } catch (err) {
+        console.warn('Box counts could not load:', err);
+      }
+
       container.innerHTML = boxes.map(b => {
-        const contents = getBoxContents(b.id);
-        const pairsCount = contents.reduce((s, c) => s + c.quantity, 0);
+        const pairsCount = pairCounts[b.id] || 0;
         const isSelected = selectedBoxIdForInspection === b.id || (!selectedBoxIdForInspection && b === boxes[0]);
         if (isSelected && !selectedBoxIdForInspection) selectedBoxIdForInspection = b.id;
 
@@ -7536,20 +7560,13 @@ ${bodyHtml}
       };
 
       try {
-        const resp = await fetch('/api/pos/create-box', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(boxObj)
-        });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res.data) boxes = res.data.boxes;
-        }
+        const res = await apiPost('/create-box', boxObj);
+        applyWriteResult(res);
       } catch (err) {
-        boxes.push(boxObj);
+        showToast(`Box NOT created: ${err.message}`, 'error');
+        return;
       }
 
-      saveToLocalCache();
       closeModal('createBoxModal');
       selectedBoxIdForInspection = boxObj.id;
       renderBoxesListView();
@@ -7558,14 +7575,29 @@ ${bodyHtml}
       showToast(`Created ${boxObj.box_number}`, 'success');
     }
 
-    function renderBoxBarcodeView() {
+    async function renderBoxBarcodeView() {
       const targetBoxId = selectedBoxIdForInspection || (boxes[0] ? boxes[0].id : null);
       if (!targetBoxId) return;
 
       const b = boxes.find(x => x.id === targetBoxId);
       if (!b) return;
 
-      const contents = getBoxContents(b.id);
+      let boxData;
+      try {
+        boxData = await api('/box-contents?' + queryString({ id: b.id }));
+      } catch (err) {
+        showToast('Could not load this box: ' + err.message, 'error');
+        return;
+      }
+      const counts = {};
+      boxData.inventory_items.forEach(pi => {
+        counts[pi.variant_id] = (counts[pi.variant_id] || 0) + 1;
+      });
+      const contents = Object.keys(counts).map(vId => {
+        const v = boxData.variants.find(x => x.id === vId);
+        const p = v ? boxData.products.find(x => x.id === v.product_id) : null;
+        return { variant: v, product: p, quantity: counts[vId] };
+      });
       const totalPairs = contents.reduce((sum, c) => sum + c.quantity, 0);
       const pName = contents.length && contents[0].product ? contents[0].product.name : 'Footwear Box';
 
@@ -7573,8 +7605,12 @@ ${bodyHtml}
       document.getElementById('boxProductSubtitle').textContent = `Model: ${pName} | Total Footwear Pairs: ${totalPairs}`;
       document.getElementById('boxBarcodeCode').textContent = b.barcode;
 
+      // data-rendered-barcode records a successful render, so printBoxBarcodeTag never prints a blank or stale barcode
+      const boxSvg = document.getElementById('boxSvg');
+      boxSvg.removeAttribute('data-rendered-barcode');
       try {
         JsBarcode("#boxSvg", b.barcode, { format: "CODE128", width: 1.8, height: 44, displayValue: true, margin: 2 });
+        boxSvg.setAttribute('data-rendered-barcode', b.barcode);
       } catch (e) { }
 
       const tableContainer = document.getElementById('boxContentsTable');
@@ -7602,13 +7638,16 @@ ${bodyHtml}
       }
     }
 
-    function addAllBoxItemsToBill() {
+    async function addAllBoxItemsToBill() {
       const targetBoxId = selectedBoxIdForInspection || (boxes[0] ? boxes[0].id : null);
       if (!targetBoxId) return;
       const b = boxes.find(x => x.id === targetBoxId);
       if (!b) return;
 
-      const availableInBox = inventory_items.filter(pi => pi.box_id === b.id && pi.status === 'In Stock' && !currentBill.some(bi => bi.piece_id === pi.id));
+      const boxData = await api('/box-contents?' + queryString({ id: b.id }));
+      mergeStock(boxData);
+      const { products, variants } = boxData;
+      const availableInBox = boxData.inventory_items.filter(pi => !currentBill.some(bi => bi.piece_id === pi.id));
       if (!availableInBox.length) {
         showToast(`No remaining in-stock pairs in ${b.box_number}.`, 'warning');
         return;
@@ -7649,97 +7688,97 @@ ${bodyHtml}
     // ============================================================
     // BARCODE LABELS (CANVAS ISOLATION PREVENTS JOINING & STRICT FILTER SELECTION)
     // ============================================================
-    function getFilteredBarcodeItems() {
-      const pId = (document.getElementById('lblFilterProduct') || {}).value || '';
-      const vCode = (document.getElementById('lblFilterVariant') || {}).value || '';
-      const sizeVal = (document.getElementById('lblFilterSize') || {}).value || '';
-      const bId = (document.getElementById('lblFilterBox') || {}).value || '';
-      const status = (document.getElementById('lblFilterStatus') || {}).value || '';
-      const rawQuery = ((document.getElementById('lblSearchInput') || {}).value || '').trim();
-      const normQ = normalizeSearchStr(rawQuery);
-      const lowerQ = rawQuery.toLowerCase();
-
-      let baseList = inventory_items.filter(item => {
-        const v = variants.find(x => x.id === item.variant_id) || {};
-        if (pId && item.product_id !== pId) return false;
-        if (vCode && v.variant_code !== vCode) return false;
-        if (sizeVal && v.size !== sizeVal) return false;
-        if (bId && item.box_id !== bId) return false;
-        if (status && item.status !== status) return false;
-        return true;
-      });
-
-      if (!rawQuery) return baseList;
-
-      // Exact piece_code or barcode check
-      if (normQ) {
-        const exactMatches = baseList.filter(item => {
-          const pc = item.piece_code || '';
-          const bc = item.barcode || '';
-          return normalizeSearchStr(pc) === normQ || pc.trim().toLowerCase() === lowerQ || normalizeSearchStr(bc) === normQ || bc.trim().toLowerCase() === lowerQ;
-        });
-        if (exactMatches.length > 0) return exactMatches;
-      }
-
-      return baseList.filter(item => {
-        const v = variants.find(x => x.id === item.variant_id) || {};
-        const p = products.find(x => x.id === item.product_id) || {};
-        const b = boxes.find(x => x.id === item.box_id) || {};
-        const str = `${item.piece_code || ''} ${item.barcode || ''} ${v.variant_code || ''} ${p.name || ''} ${p.sku || ''} ${p.category || ''} ${v.size || ''} ${v.color || ''} ${b.box_number || ''}`;
-        return smartSearchMatch(str, rawQuery);
-      });
+    // Ids of every piece matching the label filters, across the whole database
+    async function getFilteredBarcodeItems() {
+      const params = {
+        q: ((document.getElementById('lblSearchInput') || {}).value || '').trim(),
+        product_id: (document.getElementById('lblFilterProduct') || {}).value || '',
+        variant_code: (document.getElementById('lblFilterVariant') || {}).value || '',
+        size: (document.getElementById('lblFilterSize') || {}).value || '',
+        box_id: (document.getElementById('lblFilterBox') || {}).value || '',
+        status: (document.getElementById('lblFilterStatus') || {}).value || '',
+        scope: 'labels',
+        idsOnly: 1
+      };
+      return (await api('/pieces?' + queryString(params))).ids;
     }
 
-    function renderBarcodeLabelsPage(isFilterEvent = false) {
-      const container = document.getElementById('pieceLabelsGridContainer');
-      if (!container) return;
+    let labelFilteredIds = [];
+    let labelFiltersCache = null;
 
-      populateLabelFilterDropdowns();
-
+    function updateLabelSelectionCount() {
       const pId = (document.getElementById('lblFilterProduct') || {}).value || '';
       const vCode = (document.getElementById('lblFilterVariant') || {}).value || '';
       const sizeVal = (document.getElementById('lblFilterSize') || {}).value || '';
       const bId = (document.getElementById('lblFilterBox') || {}).value || '';
       const status = (document.getElementById('lblFilterStatus') || {}).value || '';
       const query = ((document.getElementById('lblSearchInput') || {}).value || '').toLowerCase().trim();
-
       const isFilterActive = Boolean(pId || vCode || sizeVal || bId || query || (status && status !== 'In Stock' && status !== ''));
-      const list = getFilteredBarcodeItems();
+      const selectedInList = labelFilteredIds.filter(id => selectedPieceIds.has(id)).length;
+      const countText = document.getElementById('lblSelectedCountText');
+      if (countText) {
+        if (isFilterActive) {
+          countText.innerHTML = `<span style="font-weight:900; color:var(--primary); font-size:14px;">${selectedInList}</span> of ${labelFilteredIds.length} filtered labels selected`;
+        } else {
+          countText.innerHTML = `<span style="font-weight:900; color:var(--primary); font-size:14px;">${selectedPieceIds.size}</span> labels selected`;
+        }
+      }
+      return isFilterActive;
+    }
+
+    async function renderBarcodeLabelsPage(isFilterEvent = false, append = false) {
+      const container = document.getElementById('pieceLabelsGridContainer');
+      if (!container || !isPageActive('barcode_labels')) return;
+
+      await populateLabelFilterDropdowns();
+
+      const st = listStates.labels;
+      let idList;
+      try {
+        idList = await getFilteredBarcodeItems();
+      } catch (err) {
+        container.innerHTML = `<div style="padding:28px; text-align:center;" class="muted">Could not load labels: ${err.message}</div>`;
+        return;
+      }
+      labelFilteredIds = idList;
+      const isFilterActive = updateLabelSelectionCount();
 
       // If user is filtering, synchronize selection to avoid leaking out-of-filter items
       if (isFilterEvent && isFilterActive) {
-        const filteredIdSet = new Set(list.map(x => x.id));
+        const filteredIdSet = new Set(idList);
         const newSelected = new Set();
         for (const id of selectedPieceIds) {
           if (filteredIdSet.has(id)) newSelected.add(id);
         }
         // If all items were previously selected or none from this product were selected, default select all filtered
-        if (selectedPieceIds.size === 0 || selectedPieceIds.size >= inventory_items.length) {
-          list.forEach(it => newSelected.add(it.id));
+        if (selectedPieceIds.size === 0 || selectedPieceIds.size >= totalPieceCount) {
+          idList.forEach(id => newSelected.add(id));
         }
         selectedPieceIds = newSelected;
-      }
-
-      const selectedInList = list.filter(item => selectedPieceIds.has(item.id)).length;
-
-      const countText = document.getElementById('lblSelectedCountText');
-      if (countText) {
-        if (isFilterActive) {
-          countText.innerHTML = `<span style="font-weight:900; color:var(--primary); font-size:14px;">${selectedInList}</span> of ${list.length} filtered labels selected`;
-        } else {
-          countText.innerHTML = `<span style="font-weight:900; color:var(--primary); font-size:14px;">${selectedPieceIds.size}</span> labels selected`;
-        }
+        updateLabelSelectionCount();
       }
 
       const btnAll = document.getElementById('btnSelectAllFiltered');
       if (btnAll) {
-        btnAll.innerHTML = `<span class="material-symbols-outlined" style="font-size:15px;">select_all</span> Select All Filtered (${list.length})`;
+        btnAll.innerHTML = `<span class="material-symbols-outlined" style="font-size:15px;">select_all</span> Select All Filtered (${idList.length})`;
       }
 
-      if (!list.length) {
+      if (!idList.length) {
+        st.items = [];
+        st.total = 0;
         container.innerHTML = `<div style="padding:28px; text-align:center;" class="muted">No barcode records matching selected filters.</div>`;
         return;
       }
+
+      const signature = idList.length + ':' + idList.slice(0, 50).join(',');
+      const data = await loadListBatch('labels', signature, append === true,
+        async (offset, limit) => {
+          const page = await apiPost('/pieces-by-ids', { ids: idList.slice(offset, offset + limit) });
+          return { ...page, total: idList.length };
+        },
+        d => d.inventory_items);
+      if (!data) return;
+      const list = st.items;
 
       // Use HTML5 <canvas> for 100% strict bitmap containment (prevents SVG horizontal bar bleeding)
       container.innerHTML = `<div class="barcode-grid">${list.map(item => {
@@ -7749,7 +7788,7 @@ ${bodyHtml}
         const isSelected = selectedPieceIds.has(item.id);
 
         return `
-          <div class="barcode-preview-card ${isSelected ? 'selected' : ''}" onclick="togglePieceSelection('${item.id}')">
+          <div class="barcode-preview-card ${isSelected ? 'selected' : ''}" data-piece-id="${item.id}" onclick="togglePieceSelection('${item.id}')">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
               <label style="margin:0; display:flex; align-items:center; gap:6px; cursor:pointer;" onclick="event.stopPropagation();">
                 <input type="checkbox" ${isSelected ? 'checked' : ''} onchange="togglePieceSelection('${item.id}')">
@@ -7760,7 +7799,7 @@ ${bodyHtml}
             <div>
               <div style="font-weight:900; font-size:14px; color:#09090b; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${p.name || 'Shoe'}</div>
               <div style="font-size:12px; color:#334155; font-weight:700; margin-top:2px;">${p.brand} • Size: <b style="color:#09090b; font-weight:900;">${v.size}</b> (${v.color})</div>
-              <div style="font-size:12px; color:#334155; font-weight:700; margin-top:2px;">${b.box_number || 'No Box'} • <b style="color:var(--primary); font-size:13.5px; font-weight:900;">${money(p.price)}</b></div>
+              <div style="font-size:12px; color:#334155; font-weight:700; margin-top:2px;">${b.box_number || 'No Box'} • <b style="color:var(--primary); font-size:13.5px; font-weight:900;">${money(p.price)}</b>${v.barcodeId ? ` • ID: <code>${v.barcodeId}</code>` : ''}</div>
             </div>
             <div class="card-barcode-box">
               <canvas id="grid-bc-${item.id}"></canvas>
@@ -7775,7 +7814,7 @@ ${bodyHtml}
           const canvasEl = document.getElementById(`grid-bc-${item.id}`);
           if (canvasEl) {
             try {
-              JsBarcode(canvasEl, item.barcode, {
+              JsBarcode(canvasEl, getLabelBarcodeValue(item), {
                 format: "CODE128",
                 width: 1.15,
                 height: 30,
@@ -7788,9 +7827,10 @@ ${bodyHtml}
           }
         });
       }, 40);
+      appendLoadMore('labels', container, () => renderBarcodeLabelsPage(false, true));
     }
 
-    function populateLabelFilterDropdowns() {
+    async function populateLabelFilterDropdowns() {
       const pSel = document.getElementById('lblFilterProduct');
       const vSel = document.getElementById('lblFilterVariant');
       const sSel = document.getElementById('lblFilterSize');
@@ -7802,12 +7842,14 @@ ${bodyHtml}
       const curS = sSel ? sSel.value : '';
       const curB = bSel.value;
 
-      pSel.innerHTML = '<option value="">All Products</option>' + products.map(p => `<option value="${p.id}" ${p.id === curP ? 'selected' : ''}>${p.name}</option>`).join('');
-      const codes = Array.from(new Set(variants.map(v => v.variant_code).filter(Boolean))).sort();
-      vSel.innerHTML = '<option value="">All Variants</option>' + codes.map(c => `<option value="${c}" ${c === curV ? 'selected' : ''}>${c}</option>`).join('');
+      if (!labelFiltersCache) labelFiltersCache = await api('/label-filters');
+      const { products: productList, variantCodes, sizes: sizeList } = labelFiltersCache;
+
+      pSel.innerHTML = '<option value="">All Products</option>' + productList.map(p => `<option value="${p.id}" ${p.id === curP ? 'selected' : ''}>${p.name}</option>`).join('');
+      vSel.innerHTML = '<option value="">All Variants</option>' + variantCodes.map(c => `<option value="${c}" ${c === curV ? 'selected' : ''}>${c}</option>`).join('');
 
       if (sSel) {
-        const sizes = Array.from(new Set(variants.map(v => v.size).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+        const sizes = [...sizeList].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
         sSel.innerHTML = '<option value="">All Sizes</option>' + sizes.map(s => `<option value="${s}" ${s === curS ? 'selected' : ''}>Size ${s}</option>`).join('');
       }
 
@@ -7817,30 +7859,38 @@ ${bodyHtml}
     function togglePieceSelection(pieceId) {
       if (selectedPieceIds.has(pieceId)) selectedPieceIds.delete(pieceId);
       else selectedPieceIds.add(pieceId);
-      renderBarcodeLabelsPage();
+      // Only this card changes, so there is no need to redraw every barcode
+      const selected = selectedPieceIds.has(pieceId);
+      const card = document.querySelector(`.barcode-preview-card[data-piece-id="${CSS.escape(pieceId)}"]`);
+      if (card) {
+        card.classList.toggle('selected', selected);
+        const box = card.querySelector('input[type="checkbox"]');
+        if (box) box.checked = selected;
+      }
+      updateLabelSelectionCount();
     }
 
-    function selectAllFilteredLabels() {
-      const list = getFilteredBarcodeItems();
+    async function selectAllFilteredLabels() {
+      const ids = await getFilteredBarcodeItems();
       // If all items in the filtered list are already selected, deselect them
-      const allSelected = list.length > 0 && list.every(pi => selectedPieceIds.has(pi.id));
+      const allSelected = ids.length > 0 && ids.every(id => selectedPieceIds.has(id));
       if (allSelected) {
-        list.forEach(pi => selectedPieceIds.delete(pi.id));
-        showToast(`Deselected ${list.length} filtered labels`, 'info');
+        ids.forEach(id => selectedPieceIds.delete(id));
+        showToast(`Deselected ${ids.length} filtered labels`, 'info');
       } else {
         selectedPieceIds.clear(); // Clear any outside selections
-        list.forEach(pi => selectedPieceIds.add(pi.id));
-        showToast(`Selected all ${list.length} filtered labels`, 'success');
+        ids.forEach(id => selectedPieceIds.add(id));
+        showToast(`Selected all ${ids.length} filtered labels`, 'success');
       }
-      renderBarcodeLabelsPage();
+      await renderBarcodeLabelsPage();
     }
 
-    function selectFirstNLabels(n) {
-      const list = getFilteredBarcodeItems();
+    async function selectFirstNLabels(n) {
+      const ids = await getFilteredBarcodeItems();
       selectedPieceIds.clear();
-      list.slice(0, n).forEach(pi => selectedPieceIds.add(pi.id));
-      renderBarcodeLabelsPage();
-      showToast(`Selected first ${Math.min(n, list.length)} filtered labels`, 'success');
+      ids.slice(0, n).forEach(id => selectedPieceIds.add(id));
+      await renderBarcodeLabelsPage();
+      showToast(`Selected first ${Math.min(n, ids.length)} filtered labels`, 'success');
     }
 
     function clearSelectedLabels() {
@@ -7849,33 +7899,31 @@ ${bodyHtml}
       showToast('Cleared label selections', 'info');
     }
 
-    function openPrintPreviewSelected() {
-      const list = getFilteredBarcodeItems();
+    // The pieces to print, fetched now because the selection can span far more than is on screen.
+    // With nothing ticked, every label in the current view is used, as it always has been.
+    async function loadSelectedLabelItems() {
+      const ids = await getFilteredBarcodeItems();
       const pId = (document.getElementById('lblFilterProduct') || {}).value || '';
       const isFiltered = Boolean(pId || (document.getElementById('lblFilterVariant') || {}).value || (document.getElementById('lblFilterSize') || {}).value || (document.getElementById('lblFilterBox') || {}).value || (document.getElementById('lblSearchInput') || {}).value);
 
-      let selected;
-      if (isFiltered) {
-        selected = list.filter(pi => selectedPieceIds.has(pi.id));
-        // If user didn't check any specific checkbox, select all in this filtered view
-        if (!selected.length && list.length > 0) {
-          selected = list;
-          list.forEach(it => selectedPieceIds.add(it.id));
-          renderBarcodeLabelsPage();
-        }
-      } else {
-        selected = inventory_items.filter(pi => selectedPieceIds.has(pi.id));
-        if (!selected.length && inventory_items.length > 0) {
-          selected = list;
-          list.forEach(it => selectedPieceIds.add(it.id));
-          renderBarcodeLabelsPage();
-        }
+      let selectedIds = isFiltered ? ids.filter(id => selectedPieceIds.has(id)) : [...selectedPieceIds];
+      if (!selectedIds.length && ids.length > 0) {
+        selectedIds = ids;
+        ids.forEach(id => selectedPieceIds.add(id));
+        await renderBarcodeLabelsPage();
       }
-
-      if (!selected || !selected.length) {
+      if (!selectedIds.length) {
         showToast('Please select at least one barcode label to print.', 'warning');
-        return;
+        return null;
       }
+      const data = await apiPost('/pieces-by-ids', { ids: selectedIds });
+      addToWorkingSet(data);
+      return data.inventory_items;
+    }
+
+    async function openPrintPreviewSelected() {
+      const selected = await loadSelectedLabelItems();
+      if (!selected) return;
 
       currentPreviewItems = selected;
       currentLabelPrintMode = settings.barcodePrintMode || 'thermal';
@@ -7885,38 +7933,15 @@ ${bodyHtml}
     }
 
     async function handlePrintBarcodesClick() {
-      const list = getFilteredBarcodeItems();
-      const pId = (document.getElementById('lblFilterProduct') || {}).value || '';
-      const isFiltered = Boolean(pId || (document.getElementById('lblFilterVariant') || {}).value || (document.getElementById('lblFilterSize') || {}).value || (document.getElementById('lblFilterBox') || {}).value || (document.getElementById('lblSearchInput') || {}).value);
-
-      let selected;
-      if (isFiltered) {
-        selected = list.filter(pi => selectedPieceIds.has(pi.id));
-        if (!selected.length && list.length > 0) {
-          selected = list;
-          list.forEach(it => selectedPieceIds.add(it.id));
-          renderBarcodeLabelsPage();
-        }
-      } else {
-        selected = inventory_items.filter(pi => selectedPieceIds.has(pi.id));
-        if (!selected.length && inventory_items.length > 0) {
-          selected = list;
-          list.forEach(it => selectedPieceIds.add(it.id));
-          renderBarcodeLabelsPage();
-        }
-      }
-
-      if (!selected || !selected.length) {
-        showToast('Please select at least one barcode label to print.', 'warning');
-        return;
-      }
+      const selected = await loadSelectedLabelItems();
+      if (!selected) return;
 
       currentPreviewItems = selected;
       if (settings.barcodePrintMode === 'thermal') {
         // One click on Print Barcodes silently prints complete batch directly to TSC TL240
         await printThermalBarcodesDirect(selected);
       } else {
-        openPrintPreviewSelected();
+        await openPrintPreviewSelected();
       }
     }
 
@@ -7972,7 +7997,10 @@ ${bodyHtml}
           const p = products.find(x => x.id === it.product_id) || {};
           const v = variants.find(x => x.id === it.variant_id) || {};
           // Only one unique identifier: the exact value encoded in the barcode
-          const uniqueIdentifier = it.barcode || it.piece_code || p.sku || '000000';
+          const uniqueIdentifier = getLabelBarcodeValue(it) || p.sku || '000000';
+          const isCompact = isCompactBarcodeValue(uniqueIdentifier);
+          const barcodeHeightMm = isCompact ? THERMAL_COMPACT_BARCODE_HEIGHT_MM : THERMAL_BARCODE_HEIGHT_MM;
+          const colourCode = labelColourCode(v.color);
 
           return `
             <div class="thermal-label-page" style="width:50.8mm; height:25.4mm; max-width:50.8mm; max-height:25.4mm; background:#ffffff; border:1px solid #94a3b8; border-radius:3px; box-sizing:border-box; padding:1.8mm 1.5mm 1.8mm 1.5mm; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; box-shadow:0 3px 8px rgba(0,0,0,0.18); position:relative; overflow:hidden; margin:4px 0;">
@@ -7981,16 +8009,18 @@ ${bodyHtml}
                 <div class="store-name" style="font-size:6.5pt; font-weight:900; text-transform:uppercase; letter-spacing:0.2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center; color:#000000;">${storeName}</div>
                 <div class="product-title" style="font-size:5.8pt; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center; color:#000000; margin-top:0.15mm;">${p.name || 'Footwear'}</div>
               </div>
-              <div class="barcode-area" style="width:100%; height:6.8mm; max-height:6.8mm; display:flex; align-items:center; justify-content:center; overflow:hidden; margin:0.25mm 0;">
+              <div class="barcode-area" style="width:100%; height:${barcodeHeightMm + 0.3}mm; max-height:${barcodeHeightMm + 0.3}mm; display:flex; align-items:center; justify-content:center; overflow:hidden; margin:0.25mm 0;">
                 <div class="barcode-svg-container" style="width:100%; height:100%; display:flex; align-items:center; justify-content:center;">${generateInlineBarcodeSvg(uniqueIdentifier)}</div>
               </div>
               <div class="label-footer" style="width:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; line-height:1.15;">
-                <div class="size-price-line" style="font-size:6.8pt; font-weight:900; display:flex; align-items:center; justify-content:center; gap:3px; width:100%; text-align:center; color:#000000; white-space:nowrap;">
+                <div class="size-price-line" style="font-size:6.8pt; font-weight:900; display:flex; align-items:center; justify-content:center; gap:2px; width:100%; text-align:center; color:#000000; white-space:nowrap;">
+                  ${isCompact ? `<span class="barcode-number" style="font-family:'Courier New', monospace; font-size:7.7pt; font-weight:900; letter-spacing:0.5px; color:#000000;">${uniqueIdentifier}</span><span class="sep" style="color:#000000; font-size:5.5pt; font-weight:900;">•</span>` : ''}
                   <span>Size: <b class="size-text" style="font-size:7.7pt;">${v.size || '-'}</b></span>
+                  ${colourCode ? `<span class="sep" style="color:#000000; font-size:5.5pt; font-weight:900;">•</span><b class="colour-code" style="font-size:7.7pt; color:#000000;">${colourCode}</b>` : ''}
                   <span class="sep" style="color:#000000; font-size:5.5pt; font-weight:900;">•</span>
                   <span class="price-text"><b>${money(p.price)}</b></span>
                 </div>
-                <div class="barcode-number" style="font-family:'Courier New', monospace; font-size:6.5pt; font-weight:900; letter-spacing:0.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center; color:#000000; margin-top:0.15mm;">${uniqueIdentifier}</div>
+                ${isCompact ? '' : `<div class="barcode-number" style="font-family:'Courier New', monospace; font-size:6.5pt; font-weight:900; letter-spacing:0.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%; text-align:center; color:#000000; margin-top:0.15mm;">${uniqueIdentifier}</div>`}
               </div>
             </div>
           `;
@@ -8013,12 +8043,13 @@ ${bodyHtml}
           const labelsHTML = pageItems.map(it => {
             const p = products.find(x => x.id === it.product_id) || {};
             const v = variants.find(x => x.id === it.variant_id) || {};
-            const uniqueIdentifier = it.barcode || it.piece_code || p.sku || '000000';
+            const uniqueIdentifier = getLabelBarcodeValue(it) || p.sku || '000000';
+            const colourCode = labelColourCode(v.color);
             return `
               <div class="barcode-label" style="width:48mm; height:29mm; border:1px dashed #cbd5e1; padding:2mm; display:flex; flex-direction:column; align-items:center; justify-content:center; background:#fff; text-align:center;">
                 <div style="font-size:7.5pt; font-weight:900; text-transform:uppercase; line-height:1; color:#000;">${storeName}</div>
                 <div style="font-size:7pt; color:#000; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%;">${p.name || 'Footwear'}</div>
-                <div style="font-size:7.5pt; font-weight:900; color:#000;">Size <b>${v.size || '-'}</b> • <b>${money(p.price)}</b></div>
+                <div style="font-size:7.5pt; font-weight:900; color:#000;">Size <b>${v.size || '-'}</b>${colourCode ? ` • <b class="colour-code">${colourCode}</b>` : ''} • <b>${money(p.price)}</b></div>
                 ${generateA4BarcodeSvg(uniqueIdentifier)}
                 <div style="font-family:monospace; font-size:8pt; font-weight:900; line-height:1; color:#000;">${uniqueIdentifier}</div>
               </div>
@@ -8043,6 +8074,13 @@ ${bodyHtml}
     const THERMAL_LABEL_WIDTH_IN = 2;     // 50.8mm label
     const A4_LABEL_GRID_DPI = 600;        // A4 sheets go to office laser printers (600/1200 DPI)
     const BARCODE_QUIET_ZONE_MODULES = 10; // CODE128 minimum quiet zone (10X) on each side
+    const THERMAL_MAX_DOTS_PER_MODULE = 3; // 0.375mm narrow bar at 203 DPI
+    const THERMAL_MIN_DOTS_PER_MODULE = 2; // Narrower bars do not scan reliably; such a label is refused, not shrunk
+    // Thermal label bar height. Taller bars let the scan line cross the symbol at an angle and route
+    // around scuffs. Compact numeric labels have room for more because the ID shares the size/price line.
+    // Keep in sync with BARCODE_HEIGHT_MM and COMPACT_BARCODE_HEIGHT_MM in server/thermalPrinter.cjs.
+    const THERMAL_BARCODE_HEIGHT_MM = 10;
+    const THERMAL_COMPACT_BARCODE_HEIGHT_MM = 12.5;
 
     function buildDotGridBarcodeSvg(barcodeText, opts) {
       const text = String(barcodeText || '').trim() || '000000';
@@ -8054,6 +8092,10 @@ ${bodyHtml}
       // Largest whole-dot module width that fits the symbol plus both quiet zones
       const neededModules = binary.length + (BARCODE_QUIET_ZONE_MODULES * 2);
       let dotsPerModule = Math.min(opts.maxDotsPerModule, Math.floor(opts.maxWidthDots / neededModules));
+      if (opts.minDotsPerModule && dotsPerModule < opts.minDotsPerModule) {
+        console.warn(`Barcode does not fit the label at ${opts.minDotsPerModule} dots per module; not generating it:`, text);
+        return '';
+      }
       if (dotsPerModule < 1) {
         console.warn('Barcode too long for label at 1 dot per module; quiet zones will be reduced:', text);
         dotsPerModule = 1;
@@ -8091,8 +8133,9 @@ ${bodyHtml}
             dpi: THERMAL_PRINTER_DPI,
             fullWidthDots: labelDots,
             maxWidthDots: labelDots - (edgeDots * 2),
-            maxDotsPerModule: 2,
-            heightDots: Math.round(6.5 / 25.4 * THERMAL_PRINTER_DPI),
+            maxDotsPerModule: THERMAL_MAX_DOTS_PER_MODULE,
+            minDotsPerModule: THERMAL_MIN_DOTS_PER_MODULE,
+            heightDots: Math.round((isCompactBarcodeValue(barcodeText) ? THERMAL_COMPACT_BARCODE_HEIGHT_MM : THERMAL_BARCODE_HEIGHT_MM) / 25.4 * THERMAL_PRINTER_DPI),
             style: 'position:absolute; left:0; display:block; margin:0;'
           });
         }
@@ -8124,6 +8167,7 @@ ${bodyHtml}
         const price = item.priceFormatted || '₹0';
         const barcodeVal = item.barcode || item.pieceCode || '000000';
         const uniqueIdentifier = barcodeVal;
+        const isCompact = isCompactBarcodeValue(barcodeVal);
 
         let barcodeContent = '';
         if (item.barcodeDataUrl) {
@@ -8136,7 +8180,7 @@ ${bodyHtml}
         }
 
         return `
-          <div class="thermal-label-page" data-page-index="${idx + 1}">
+          <div class="thermal-label-page${isCompact ? ' compact-id' : ''}" data-page-index="${idx + 1}">
             <div class="label-header">
               <div class="store-name">${store}</div>
               <div class="product-title">${pName}</div>
@@ -8146,11 +8190,13 @@ ${bodyHtml}
             </div>
             <div class="label-footer">
               <div class="size-price-line">
+                ${isCompact ? `<span class="barcode-number">${uniqueIdentifier}</span><span class="sep">•</span>` : ''}
                 <span class="size-text">${size}</span>
+                ${item.colourCode ? `<span class="sep">•</span><span class="colour-code">${item.colourCode}</span>` : ''}
                 <span class="sep">•</span>
                 <span class="price-text">${price}</span>
               </div>
-              <div class="barcode-number">${uniqueIdentifier}</div>
+              ${isCompact ? '' : `<div class="barcode-number">${uniqueIdentifier}</div>`}
             </div>
           </div>
         `;
@@ -8240,8 +8286,8 @@ ${bodyHtml}
     }
     .barcode-area {
       width: 100%;
-      height: 6.8mm;
-      max-height: 6.8mm;
+      height: ${THERMAL_BARCODE_HEIGHT_MM + 0.3}mm;
+      max-height: ${THERMAL_BARCODE_HEIGHT_MM + 0.3}mm;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -8249,7 +8295,7 @@ ${bodyHtml}
       margin: 0.25mm 0;
     }
     .barcode-graphic {
-      height: 6.5mm;
+      height: ${THERMAL_BARCODE_HEIGHT_MM}mm;
       max-width: 42mm;
       object-fit: contain;
       image-rendering: pixelated;
@@ -8278,12 +8324,15 @@ ${bodyHtml}
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 3px;
+      gap: 2px;
       width: 100%;
       white-space: nowrap;
       text-align: center;
     }
-    .size-text {
+    .size-price-line > * {
+      flex: none; /* A tight line must never shorten the printed Barcode ID */
+    }
+    .size-text, .colour-code {
       font-size: 7.7pt;
       font-weight: 900;
       color: #000000;
@@ -8310,6 +8359,14 @@ ${bodyHtml}
       margin-top: 0.15mm;
       text-align: center;
     }
+    .compact-id .barcode-area {
+      height: ${THERMAL_COMPACT_BARCODE_HEIGHT_MM + 0.3}mm;
+      max-height: ${THERMAL_COMPACT_BARCODE_HEIGHT_MM + 0.3}mm;
+    }
+    .compact-id .barcode-number {
+      font-size: 7.7pt;
+      margin-top: 0;
+    }
   </style>
 </head>
 <body>
@@ -8327,6 +8384,12 @@ ${pagesHtml}
       if (currentLabelPrintMode === 'thermal') {
         await printThermalBarcodesDirect(currentPreviewItems);
       } else {
+        // Never print a label with a blank barcode area
+        const renderedCount = document.querySelectorAll('#printPreviewPages .barcode-label svg[data-dots-per-module]').length;
+        if (renderedCount !== currentPreviewItems.length) {
+          showToast(`Barcode could not be generated for ${currentPreviewItems.length - renderedCount} label(s). Nothing was printed.`, 'error');
+          return;
+        }
         document.body.className = 'printing-labels';
         window.print();
       }
@@ -8335,6 +8398,17 @@ ${pagesHtml}
     async function printThermalBarcodesDirect(items) {
       const printerName = settings.thermalPrinterName || 'TSC TL240';
       const storeName = (settings.storeName || 'MAULANA SHOES').toUpperCase();
+
+      // Never print a label with a blank barcode area
+      if (typeof JsBarcode !== 'function') {
+        showToast('Barcode generator failed to load. Restart the app. Labels were not printed.', 'error');
+        return;
+      }
+      const failedCodes = items.map(it => getLabelBarcodeValue(it) || '000000').filter(code => !generateInlineBarcodeSvg(code));
+      if (failedCodes.length) {
+        showToast(`Barcode could not be generated for: ${failedCodes.join(', ')}. Restart the app to assign its Barcode ID. Labels were not printed.`, 'error');
+        return;
+      }
 
       if (window.electronAPI && typeof window.electronAPI.printThermal === 'function') {
         showToast(`Submitting ${items.length} label(s) silently to ${printerName}...`, 'info');
@@ -8347,8 +8421,9 @@ ${pagesHtml}
             productName: p.name || 'Footwear',
             sku: p.sku || '',
             size: v.size || '-',
+            colourCode: labelColourCode(v.color),
             priceFormatted: money(p.price),
-            barcode: it.barcode,
+            barcode: getLabelBarcodeValue(it),
             pieceCode: it.piece_code,
             barcodeDataUrl: ''
           };
@@ -8568,11 +8643,13 @@ ${pagesHtml}
           <div style="font-size:12.5px; font-weight:700; color:#334155; margin-top:3px;">SKU: <code>${p.sku}</code> • Brand: <b style="color:#09090b;">${p.brand}</b></div>
           <div style="margin:10px 0;">
             <canvas id="pieceDetailCanvas" style="height:44px; max-width:220px; margin:0 auto; display:block;"></canvas>
-            <div style="font-family:monospace; font-weight:900; font-size:16px; color:#09090b; margin-top:3px;">${item.piece_code}</div>
+            <div style="font-family:monospace; font-weight:900; font-size:16px; color:#09090b; margin-top:3px;">${getLabelBarcodeValue(item)}</div>
           </div>
         </div>
         <table>
           <tbody>
+            <tr><td><b style="color:#09090b; font-weight:800;">Piece ID</b></td><td><code>${item.piece_code}</code></td></tr>
+            <tr><td><b style="color:#09090b; font-weight:800;">Barcode ID</b></td><td><code>${v.barcodeId || '-'}</code></td></tr>
             <tr><td><b style="color:#09090b; font-weight:800;">Size / Variant</b></td><td><b style="font-size:14px; font-weight:900; color:#09090b;">${(v.size && v.size !== 'Free Size' && v.size !== 'N/A' && v.size !== '-') ? 'Size ' + v.size : (v.size || '-')}</b> <span style="font-weight:700; color:#1e293b;">(${v.color})</span></td></tr>
             <tr><td><b style="color:#09090b; font-weight:800;">Physical Box</b></td><td><span class="box-tag" style="font-weight:800;">${b.box_number}</span></td></tr>
             <tr><td><b style="color:#09090b; font-weight:800;">Selling Price</b></td><td><b style="font-size:15px; font-weight:900; color:var(--primary);">${money(p.price)}</b> <span style="color:#475569; font-weight:600; text-decoration:line-through; font-size:12.5px;">(MRP: ${money(p.mrp)})</span></td></tr>
@@ -8591,7 +8668,7 @@ ${pagesHtml}
         const c = document.getElementById('pieceDetailCanvas');
         if (c) {
           try {
-            JsBarcode(c, item.barcode, { format: "CODE128", width: 1.8, height: 40, displayValue: false, margin: 2 });
+            JsBarcode(c, getLabelBarcodeValue(item), { format: "CODE128", width: 1.8, height: 40, displayValue: false, margin: 2 });
           } catch (e) { }
         }
       }, 40);
@@ -8655,22 +8732,13 @@ ${pagesHtml}
       applySettingsToUI();
 
       try {
-        const resp = await fetch('/api/pos/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(settings)
-        });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res && res.data && res.data.settings) {
-            settings = { ...settings, ...res.data.settings };
-          }
-        }
+        const res = await apiPost('/settings', settings);
+        applyWriteResult(res);
       } catch (err) {
-        console.warn('Backend settings update error, saving locally:', err);
+        showToast(`Settings NOT saved: ${err.message}`, 'error');
+        return;
       }
 
-      await saveToLocalCache();
       showToast('Settings & Terms & Conditions saved successfully!', 'success');
     }
 
@@ -8680,27 +8748,23 @@ ${pagesHtml}
       if (locEl) locEl.textContent = settings.storeAddress ? settings.storeAddress.split(',')[0] : 'Begumpeth, Solapur';
     }
 
-    function exportBackupAction() {
-      const backupData = {
-        version: '2.3',
-        exported_at: new Date().toISOString(),
-        settings,
-        products,
-        variants,
-        boxes,
-        box_items,
-        inventory_items,
-        sales,
-        activities
-      };
-
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backupData, null, 2));
+    async function exportBackupAction() {
+      let backupData;
+      try {
+        backupData = await api('/export-backup');
+      } catch (err) {
+        showToast('Could not export backup: ' + err.message, 'error');
+        return;
+      }
+      const blob = new Blob([JSON.stringify({ version: '2.3', exported_at: new Date().toISOString(), ...backupData }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
       const downloadAnchor = document.createElement('a');
-      downloadAnchor.setAttribute("href", dataStr);
-      downloadAnchor.setAttribute("download", `maulana_pos_backup_${new Date().toISOString().slice(0, 10)}.json`);
+      downloadAnchor.setAttribute('href', url);
+      downloadAnchor.setAttribute('download', `maulana_pos_backup_${new Date().toISOString().slice(0, 10)}.json`);
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       downloadAnchor.remove();
+      URL.revokeObjectURL(url);
       showToast('JSON Backup exported successfully!', 'success');
     }
 
@@ -8721,26 +8785,10 @@ ${pagesHtml}
             throw new Error('Invalid backup file structure.');
           }
 
-          try {
-            await fetch('/api/pos/import-backup', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(imported)
-            });
-          } catch (apiErr) {
-            console.warn('Backend API import error, applying locally:', apiErr);
-          }
+          // One verified transaction on the database side, after a safety backup of the current data
+          const res = await apiPost('/import-backup', imported);
+          applyWriteResult(res);
 
-          products = imported.products || [];
-          variants = imported.variants || [];
-          boxes = imported.boxes || [];
-          box_items = imported.box_items || [];
-          inventory_items = imported.inventory_items || [];
-          sales = imported.sales || [];
-          activities = imported.activities || [];
-          if (imported.settings) settings = { ...settings, ...imported.settings };
-
-          saveToLocalCache();
           applySettingsToUI();
           updateDashboard();
           renderProducts();
@@ -8759,48 +8807,29 @@ ${pagesHtml}
     // ============================================================
     // QUICK CATALOG & MANUAL SEARCH MODAL (F4)
     // ============================================================
-    function renderQuickCatalog(forcedQuery) {
+    async function renderQuickCatalog(forcedQuery, append = false) {
       const container = document.getElementById('catalogListContainer');
       const countEl = document.getElementById('catalogCountText');
-      if (!container) return;
+      if (!container || !isPageActive('billing')) return;
 
       const rawQ = (typeof forcedQuery === 'string'
         ? forcedQuery.trim()
         : ((document.getElementById('catalogFilterInput') ? document.getElementById('catalogFilterInput').value : '') ||
           (document.getElementById('scanId') ? document.getElementById('scanId').value : '')).trim());
-      const normQ = normalizeSearchStr(rawQ);
-      const lowerQ = rawQ.toLowerCase();
 
-      let list = products;
-      if (rawQ) {
-        // Exact unique SKU or Name match isolation
-        if (normQ) {
-          const exactMatches = products.filter(p => {
-            const sku = p.sku || '';
-            const name = p.name || '';
-            return (
-              normalizeSearchStr(sku) === normQ ||
-              sku.trim().toLowerCase() === lowerQ ||
-              normalizeSearchStr(name) === normQ ||
-              name.trim().toLowerCase() === lowerQ
-            );
-          });
-          if (exactMatches.length > 0) {
-            list = exactMatches;
-          } else {
-            list = products.filter(p => {
-              const pVars = getProductVariants(p.id);
-              const pPieces = inventory_items.filter(pi => pi.product_id === p.id);
-              const varsStr = pVars.map(v => `${v.variant_code} ${v.size} Sz ${v.size} ${v.color} ${p.sku}-${v.color} ${p.sku}${v.color} ${p.sku}-${v.variant_code} ${p.sku}${v.variant_code} ${p.sku}-${v.size} ${p.sku}${v.size}`).join(' ');
-              const piecesStr = pPieces.map(pi => `${pi.piece_code} ${pi.barcode}`).join(' ');
-              const str = `${p.name} ${p.brand} ${p.category} ${p.sku} ${varsStr} ${piecesStr}`;
-              return smartSearchMatch(str, rawQ);
-            });
-          }
-        }
+      let data;
+      try {
+        data = await loadListBatch('catalog', rawQ, append === true,
+          (offset, limit) => api('/products?' + queryString({ q: rawQ, offset, limit })),
+          d => d.products);
+      } catch (err) {
+        container.innerHTML = `<div style="padding:16px; text-align:center;" class="muted">Could not load the catalog: ${err.message}</div>`;
+        return;
       }
+      if (!data) return;
+      const list = listStates.catalog.items;
 
-      if (countEl) countEl.textContent = `${list.length} models`;
+      if (countEl) countEl.textContent = `${listStates.catalog.total} models`;
 
       if (!list.length) {
         container.innerHTML = `<div style="padding:16px; text-align:center;" class="muted">No footwear models found.</div>`;
@@ -8829,14 +8858,18 @@ ${pagesHtml}
           </div>
         `;
       }).join('');
+      appendLoadMore('catalog', container, () => renderQuickCatalog(rawQ, true));
     }
 
-    function addNonFootwearDirectToBill(productId) {
-      const p = products.find(x => x.id === productId);
+    async function addNonFootwearDirectToBill(productId) {
+      const ctx = await api('/pieces-for?' + queryString({ productId }));
+      mergeStock(ctx);
+      const { inventory_items } = ctx;
+      const p = ctx.products[0];
       if (!p) return;
 
       const isExch = (billingScanMode === 'exchange');
-      const pVars = getProductVariants(p.id);
+      const pVars = ctx.variants;
       const variant = pVars[0] || { id: 'VAR-' + p.id, size: '-', color: '-' };
 
       let availablePiece = inventory_items.find(pi => pi.product_id === p.id && (isExch ? true : pi.status === 'In Stock') && !currentBill.some(bi => bi.piece_id === pi.id));
@@ -8866,12 +8899,15 @@ ${pagesHtml}
       focusScanner();
     }
 
-    function addVariantDirectToBill(variantId) {
-      const variant = variants.find(x => x.id === variantId);
+    async function addVariantDirectToBill(variantId) {
+      const ctx = await api('/pieces-for?' + queryString({ variantId }));
+      mergeStock(ctx);
+      const { inventory_items, boxes } = ctx;
+      const variant = ctx.variants[0];
       if (!variant) return;
 
       const isExch = (billingScanMode === 'exchange');
-      const p = products.find(x => x.id === variant.product_id) || {};
+      const p = ctx.products[0] || {};
 
       let availablePiece = inventory_items.find(pi => pi.variant_id === variant.id && (isExch ? true : pi.status === 'In Stock') && !currentBill.some(bi => bi.piece_id === pi.id));
       if (!availablePiece && !isExch) {
@@ -8909,43 +8945,30 @@ ${pagesHtml}
       setTimeout(() => document.getElementById('modalSearchInput').focus(), 50);
     }
 
-    function renderModalSearchResults() {
+    let modalSearchToken = 0;
+
+    async function renderModalSearchResults() {
       const container = document.getElementById('modalSearchResultsTable');
       if (!container) return;
       const rawQuery = (document.getElementById('modalSearchInput').value || '').trim();
-      const normQ = normalizeSearchStr(rawQuery);
-      const lowerQ = rawQuery.toLowerCase();
-
-      let targetProducts = products;
-      if (rawQuery && normQ) {
-        const exactMatches = products.filter(p => {
-          const sku = p.sku || '';
-          const name = p.name || '';
-          return (
-            normalizeSearchStr(sku) === normQ ||
-            sku.trim().toLowerCase() === lowerQ ||
-            normalizeSearchStr(name) === normQ ||
-            name.trim().toLowerCase() === lowerQ
-          );
-        });
-        if (exactMatches.length > 0) {
-          targetProducts = exactMatches;
-        }
+      const token = ++modalSearchToken;
+      let data;
+      try {
+        data = await api('/products?' + queryString({ q: rawQuery, limit: 50 }));
+      } catch (err) {
+        container.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:24px;" class="muted">Search failed: ${err.message}</td></tr>`;
+        return;
       }
+      if (token !== modalSearchToken) return;
+      mergeStock(data);
 
+      // Show the matching sizes of each product found, or all its sizes if the match was elsewhere
+      // (for example on a piece code or the product's own name)
       const results = [];
-      targetProducts.forEach(p => {
-        const pVars = getProductVariants(p.id);
-        const pPieces = inventory_items.filter(pi => pi.product_id === p.id);
-        pVars.forEach(v => {
-          const vStock = getVariantStock(v.id);
-          const vPieces = pPieces.filter(pi => pi.variant_id === v.id);
-          const pieceCodes = vPieces.map(pi => `${pi.piece_code} ${pi.barcode}`).join(' ');
-          const searchStr = `${p.name} ${p.brand} ${p.category} ${p.sku} ${v.variant_code} ${v.size} ${v.color} ${p.sku}-${v.color} ${p.sku}${v.color} ${pieceCodes}`;
-          if (!rawQuery || targetProducts !== products || smartSearchMatch(searchStr, rawQuery)) {
-            results.push({ p, v, vStock });
-          }
-        });
+      data.products.forEach(p => {
+        const pVars = data.variants.filter(v => v.product_id === p.id);
+        const matching = rawQuery ? pVars.filter(v => smartSearchMatch(`${p.name} ${p.brand} ${p.category} ${p.sku} ${v.variant_code} ${v.barcodeId || ''} ${v.size} ${v.color} ${p.sku}-${v.color} ${p.sku}${v.color}`, rawQuery)) : pVars;
+        (matching.length ? matching : pVars).forEach(v => results.push({ p, v, vStock: getVariantStock(v.id) }));
       });
 
       if (!results.length) {

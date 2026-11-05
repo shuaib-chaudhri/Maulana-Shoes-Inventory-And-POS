@@ -1,6 +1,7 @@
 const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { APP_FILES, APP_DIRS, runVerification } = require('./verify_asar.cjs');
 
 const rootDir = path.resolve(__dirname, '..');
 const releaseDir = path.join(rootDir, 'release');
@@ -24,43 +25,31 @@ function copyDirSync(srcDir, destDir) {
   }
 }
 
-// 1. If unpacked release does not exist (e.g. fresh clone or CI runner), bootstrap it via electron-builder
-if (!fs.existsSync(asarFile)) {
-  console.log('Unpacked base not found at:', asarFile);
-  console.log('Generating win-unpacked directory using electron-builder...');
-  cp.execSync('npx electron-builder --win --dir --config.directories.output=release', { cwd: rootDir, stdio: 'inherit' });
-}
+// 1. Always start from a new unpacked app, so nothing from an earlier build can reach the installer.
+// A failure to delete here usually means release/win-unpacked is still running.
+console.log('Generating a clean win-unpacked directory using electron-builder...');
+fs.rmSync(unpackedDir, { recursive: true, force: true });
+cp.execSync('npx electron-builder --win --dir --config.directories.output=release', { cwd: rootDir, stdio: 'inherit' });
 
-console.log('Extracting asar from:', asarFile);
-if (fs.existsSync(stagingDir)) {
-  fs.rmSync(stagingDir, { recursive: true, force: true });
-}
+// The SQLite addon loads from resources/native, so nothing the app uses lives in app.asar.unpacked
+fs.rmSync(`${asarFile}.unpacked`, { recursive: true, force: true });
 
-cp.execSync(`npx asar extract "${asarFile}" "${stagingDir}"`, { stdio: 'inherit' });
+// The asar is staged from the source alone, never from the previous asar, so deleted files do not survive
+fs.rmSync(stagingDir, { recursive: true, force: true });
+fs.mkdirSync(stagingDir, { recursive: true });
 
-console.log('Copying updated project files into staging...');
-const filesToCopy = [
-  'main.cjs',
-  'preload.cjs',
-  'server.cjs',
-  'maulana_pos_data.json',
-  'logo.png',
-  'receipt_logo_thermal.png',
-  'package.json'
-];
-
-for (const f of filesToCopy) {
+console.log('Copying project files into staging...');
+for (const f of APP_FILES) {
   const src = path.join(rootDir, f);
   if (fs.existsSync(src)) {
     fs.copyFileSync(src, path.join(stagingDir, f));
   }
 }
 
-// Copy build output directories: dist, server, build
-copyDirSync(path.join(rootDir, 'dist'), path.join(stagingDir, 'dist'));
-copyDirSync(path.join(rootDir, 'server'), path.join(stagingDir, 'server'));
-if (fs.existsSync(path.join(rootDir, 'build'))) {
-  copyDirSync(path.join(rootDir, 'build'), path.join(stagingDir, 'build'));
+for (const dir of APP_DIRS) {
+  if (fs.existsSync(path.join(rootDir, dir))) {
+    copyDirSync(path.join(rootDir, dir), path.join(stagingDir, dir));
+  }
 }
 
 // 2. Collect ALL production & transitive dependencies dynamically
@@ -158,7 +147,7 @@ const stagingNodeModules = path.join(stagingDir, 'node_modules');
 if (!fs.existsSync(stagingNodeModules)) fs.mkdirSync(stagingNodeModules, { recursive: true });
 
 for (const depRel of allDeps) {
-  if (depRel === 'better-sqlite3') continue; // Native addon already preserved from extracted ASAR
+  if (depRel === 'better-sqlite3') continue; // Handled below: JavaScript only, the addon ships in resources/native
   const src = path.join(rootDir, 'node_modules', depRel);
   const dest = path.join(stagingNodeModules, depRel);
   if (fs.existsSync(src)) {
@@ -167,6 +156,21 @@ for (const depRel of allDeps) {
     copyDirSync(src, dest);
   }
 }
+
+// better-sqlite3: only its JavaScript goes in the asar. Its sources (tens of MB) and the Node build are not
+// needed, and the Electron build lives outside the asar where the OS can load it.
+const stagedSqlite = path.join(stagingNodeModules, 'better-sqlite3');
+fs.rmSync(stagedSqlite, { recursive: true, force: true });
+copyDirSync(path.join(rootDir, 'node_modules', 'better-sqlite3', 'lib'), path.join(stagedSqlite, 'lib'));
+fs.copyFileSync(path.join(rootDir, 'node_modules', 'better-sqlite3', 'package.json'), path.join(stagedSqlite, 'package.json'));
+
+const nativeSrc = path.join(rootDir, 'native', 'better_sqlite3.node');
+if (!fs.existsSync(nativeSrc)) {
+  console.error('FATAL: native/better_sqlite3.node is missing. Run: npm run native:electron');
+  process.exit(1);
+}
+fs.mkdirSync(path.join(resDir, 'native'), { recursive: true });
+fs.copyFileSync(nativeSrc, path.join(resDir, 'native', 'better_sqlite3.node'));
 
 // Extra redundancy: ensure graceful-fs and fs-extra are present both at root staging and nested under electron-updater
 const rootGracefulFs = path.join(rootDir, 'node_modules', 'graceful-fs');
@@ -247,6 +251,9 @@ const requiredEntries = [
   'node_modules/builder-util-runtime',
   'node_modules/js-yaml',
   'app-update.yml',
+  'node_modules/better-sqlite3/lib/database.js',
+  'server/db.cjs',
+  'server/migration.cjs',
   'main.cjs',
   'preload.cjs',
   'server.cjs'
@@ -261,6 +268,7 @@ for (const entry of requiredEntries) {
   }
 }
 console.log('ASAR_VERIFICATION_PASSED: All required updater modules and metadata verified inside app.asar!');
+runVerification();
 
 // 6. Clean up staging directory
 console.log('Cleaning up staging directory...');

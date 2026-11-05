@@ -1,7 +1,7 @@
 {
   "name": "maulana-shoes-inventory-pos",
   "private": true,
-  "version": "1.0.14",
+  "version": "1.0.18",
   "main": "main.cjs",
   "type": "module",
   "repository": {
@@ -14,19 +14,19 @@
     "preview": "vite preview",
     "start": "node server.cjs",
     "electron:dev": "electron .",
-    "dist": "node scripts/apply-icon.cjs && electron-builder --win nsis --prepackaged release/win-unpacked",
-    "dist:installer": "node scripts/apply-icon.cjs && electron-builder --win nsis --prepackaged release/win-unpacked",
-    "dist:publish": "node scripts/apply-icon.cjs && electron-builder --win nsis --prepackaged release/win-unpacked --publish always",
-    "release:pack": "npm run build && node scripts/repack_asar.cjs && npm run dist:installer",
-    "release:publish": "npm run build && node scripts/repack_asar.cjs && npm run dist:publish"
+    "dist": "npm run release:pack",
+    "dist:installer": "node scripts/verify_asar.cjs && node scripts/apply-icon.cjs && electron-builder --win nsis --prepackaged release/win-unpacked",
+    "dist:publish": "node scripts/verify_asar.cjs && node scripts/apply-icon.cjs && electron-builder --win nsis --prepackaged release/win-unpacked --publish always",
+    "native:electron": "node scripts/fetch_electron_sqlite.cjs",
+    "test": "node test/barcodeIds.test.cjs && node test/sqliteStore.test.cjs",
+    "release:pack": "npm run native:electron && npm run build && node scripts/repack_asar.cjs && npm run dist:installer",
+    "release:publish": "npm run native:electron && npm run build && node scripts/repack_asar.cjs && npm run dist:publish"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.4",
+    "better-sqlite3": "12.6.2",
     "electron-updater": "^6.8.9",
     "jsbarcode": "^3.12.3"
-  },
-  "optionalDependencies": {
-    "better-sqlite3": "^13.0.3"
   },
   "devDependencies": {
     "@rollup/rollup-win32-x64-msvc": "^4.64.5",
@@ -68,6 +68,7 @@
     "extraMetadata": {
       "main": "main.cjs"
     },
+    "npmRebuild": false,
     "asar": true,
     "asarUnpack": [
       "**/*.node"
