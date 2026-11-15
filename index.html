@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Maulana Shoes — POS & Inventory Management</title>
+  <title>Maulana Shoes POS & Inventory Management</title>
   <!-- Local fonts (offline): Inter + Material Symbols Outlined -->
   <link rel="stylesheet" href="./src/assets/fonts/fonts.css" />
   <!-- JsBarcode Library for Barcode Generation (bundled from node_modules, works offline).
@@ -1992,7 +1992,7 @@
       </div>
 
       <nav class="sidebar-nav">
-        <button class="active" onclick="showPage('dashboard', this)">
+        <button onclick="showPage('dashboard', this)">
           <span class="material-symbols-outlined">dashboard</span>
           <span>Dashboard</span>
         </button>
@@ -2004,7 +2004,7 @@
           <span class="material-symbols-outlined">warehouse</span>
           <span>Inventory</span>
         </button>
-        <button onclick="showPage('billing', this)">
+        <button class="active" onclick="showPage('billing', this)">
           <span class="material-symbols-outlined">point_of_sale</span>
           <span>Billing / POS</span>
         </button>
@@ -2050,11 +2050,11 @@
       <div id="toastContainer"></div>
 
       <!-- 1. DASHBOARD PAGE -->
-      <section id="dashboard" class="page active">
+      <section id="dashboard" class="page">
         <div class="page-header-flex">
           <div>
             <h2 class="page-title"><span class="material-symbols-outlined" style="color:var(--primary)">dashboard</span>
-              Maulana Shoes — Store Overview</h2>
+              Maulana Shoes - Store Overview</h2>
             <p class="page-subtitle">Today's sales, stock and business at a glance</p>
           </div>
           <!-- Timeframe selector -->
@@ -2278,7 +2278,7 @@
       </section>
 
       <!-- 4. POS BILLING PAGE (Desktop Optimized Two-Column Layout) -->
-      <section id="billing" class="page">
+      <section id="billing" class="page active">
         <div class="page-header-flex" style="margin-bottom:8px; padding-bottom:6px;">
           <div>
             <h2 class="page-title"><span class="material-symbols-outlined"
@@ -2645,7 +2645,6 @@
             <div id="salesFilterSummaryBar"
               style="background:#f8fafc; border:1.5px solid var(--border-color); border-radius:var(--radius-md); padding:8px 12px; font-size:13px; font-weight:700; display:flex; justify-content:space-between;">
               <span id="salesSummaryCount">Showing 0 bills</span>
-              <span id="salesSummaryRevenue" style="color:var(--primary); font-weight:900;">Total: ₹0</span>
             </div>
           </div>
 
@@ -2930,6 +2929,31 @@
           </div>
         </div>
 
+        <!-- Dashboard & Reports Password -->
+        <div class="panel">
+          <h3 class="panel-title"><span class="material-symbols-outlined" style="color:var(--primary)">lock</span>
+            Dashboard &amp; Reports Password</h3>
+          <p id="setLockIntro" style="font-size:13px; font-weight:600; color:#334155; margin-bottom:14px;"></p>
+          
+          <div id="setLockRow" class="form-row three-col">
+            <div id="setLockCurrentWrap">
+              <label>Current Password *</label>
+              <input id="setLockCurrent" type="password" autocomplete="off">
+            </div>
+            <div>
+              <label>New Password * (min. 4 characters)</label>
+              <input id="setLockNew" type="password" autocomplete="new-password">
+            </div>
+            <div>
+              <label>Confirm New Password *</label>
+              <input id="setLockConfirm" type="password" autocomplete="new-password"
+                onkeydown="if(event.key==='Enter')changeSectionPasswordAction()">
+            </div>
+          </div>
+          <button type="button" class="btn primary" onclick="changeSectionPasswordAction()"><span
+              class="material-symbols-outlined">key</span> <span id="setLockButtonText">Change Password</span></button>
+        </div>
+
         <!-- System Local Storage & Hard Disk Auto-Save Center -->
         <div class="panel">
           <div
@@ -2938,10 +2962,6 @@
                 style="color:var(--primary)">save</span> System Local Storage & PC Hard Disk Auto-Save</h3>
 
           </div>
-          <p style="font-size:13px; font-weight:600; color:#334155; margin-bottom:14px;">
-            Your store data is kept in a SQLite database on this computer, with an automatic copy each day. Your original
-            data file is kept unchanged as a recovery backup.
-          </p>
 
 
           <div
@@ -2957,7 +2977,7 @@
 
           <div style="display:flex; gap:10px; flex-wrap:wrap;">
             <button class="btn primary" onclick="saveToSystemLocalStorageNow()"><span
-                class="material-symbols-outlined">save</span> 💾 Save to PC Local Storage Now</button>
+                class="material-symbols-outlined">save</span> Save to PC Local Storage Now</button>
             <button class="btn" onclick="exportBackupAction()"><span class="material-symbols-outlined">download</span>
               Export JSON Backup File</button>
             <button class="btn" onclick="document.getElementById('backupFileInput').click()"><span
@@ -2974,6 +2994,75 @@
   <!-- ============================================================ -->
   <!-- MODALS -->
   <!-- ============================================================ -->
+
+  <!-- DASHBOARD / REPORTS PASSWORD MODAL -->
+  <div id="sectionLockModal" class="modal-backdrop">
+    <div class="modal-content" style="max-width:380px;">
+      <div class="modal-header">
+        <h3><span class="material-symbols-outlined" style="color:var(--primary)">lock</span>
+          <span id="sectionLockTitle">Section is locked</span></h3>
+        <button class="btn icon-only" onclick="closeSectionLockModal()"><span
+            class="material-symbols-outlined">close</span></button>
+      </div>
+      <div id="sectionLockNotSet" class="modal-body" style="display:none;">
+        <p style="font-size:13px; color:#1e293b; margin:0; line-height:1.5;">
+          No password has been set yet. Set one in <b>Settings &rarr; Dashboard &amp; Reports Password</b> to open
+          this section.
+        </p>
+      </div>
+      <div id="sectionLockEntry" class="modal-body">
+        <p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
+          Enter the password to open this section.
+        </p>
+        <label style="font-weight:700;" for="sectionLockPassword">Password</label>
+        <input id="sectionLockPassword" type="password" autocomplete="off"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();submitSectionUnlock();}">
+        <p id="sectionLockError"
+          style="display:none; color:var(--danger); font-size:12.5px; font-weight:700; margin:8px 0 0;"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeSectionLockModal()">Cancel</button>
+        <button id="btnSectionGoSettings" class="btn primary" type="button" style="display:none;"
+          onclick="closeSectionLockModal(); showPage('settings', document.querySelectorAll('nav.sidebar-nav button')[8]);"><span
+            class="material-symbols-outlined">settings</span> Go to Settings</button>
+        <button id="btnSectionUnlock" class="btn primary" type="button" onclick="submitSectionUnlock()"><span
+            class="material-symbols-outlined">lock_open</span> Unlock</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RESET PRIMARY PASSWORD MODAL (offered when master password is used) -->
+  <div id="resetPrimaryPasswordModal" class="modal-backdrop">
+    <div class="modal-content" style="max-width:400px;">
+      <div class="modal-header">
+        <h3><span class="material-symbols-outlined" style="color:var(--primary)">lock_reset</span>
+          <span>Reset Primary Password</span></h3>
+        <button class="btn icon-only" onclick="closeModal('resetPrimaryPasswordModal')"><span
+            class="material-symbols-outlined">close</span></button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size:13px; color:#334155; margin:0 0 14px; line-height:1.5;">
+          You unlocked this section using the master password. You can reset your primary password below and save a new one, or continue without resetting.
+        </p>
+        <div style="margin-bottom:12px;">
+          <label style="font-weight:700; display:block; margin-bottom:4px;" for="resetPrimaryNew">New Primary Password * (min. 4 characters)</label>
+          <input id="resetPrimaryNew" type="password" autocomplete="new-password" style="width:100%;">
+        </div>
+        <div>
+          <label style="font-weight:700; display:block; margin-bottom:4px;" for="resetPrimaryConfirm">Confirm New Password *</label>
+          <input id="resetPrimaryConfirm" type="password" autocomplete="new-password" style="width:100%;"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();submitResetPrimaryPassword();}">
+        </div>
+        <p id="resetPrimaryError"
+          style="display:none; color:var(--danger); font-size:12.5px; font-weight:700; margin:10px 0 0;"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('resetPrimaryPasswordModal')">Skip / Continue</button>
+        <button id="btnSaveResetPrimary" class="btn primary" type="button" onclick="submitResetPrimaryPassword()"><span
+            class="material-symbols-outlined">save</span> Save New Password</button>
+      </div>
+    </div>
+  </div>
 
   <!-- DELETE PRODUCT CONFIRMATION MODAL -->
   <div id="confirmDeleteProductModal" class="modal-backdrop">
@@ -3730,9 +3819,9 @@
 
       applySettingsToUI();
       populateSettingsForm();
-      updateDashboard();
-      renderBill();
       populateBoxSelect();
+      // Every launch opens on Billing; Dashboard and Reports stay locked until their password is entered
+      showPage('billing', document.querySelectorAll('nav.sidebar-nav button')[3]);
       setupGlobalKeyShortcuts();
       fetchSystemStorageStatus();
       updateSystemStorageUI();
@@ -3792,7 +3881,189 @@
     // ============================================================
     // NAVIGATION & VIEW CONTROLLER
     // ============================================================
+    // Dashboard and Reports ask for the password once per app session. Unlocked sections are kept only
+    // in memory, so closing and reopening the app locks them again. Every route into a page goes
+    // through showPage, so this check cannot be skipped from the sidebar, shortcuts or other buttons.
+    const LOCKED_PAGES = { dashboard: 'Dashboard', reports: 'Reports' };
+    const unlockedPages = new Set();
+    let pendingLockedPage = null;
+
+    // True once the owner has set a password. Until then the sections stay locked and point to Settings.
+    async function fetchSectionPasswordIsSet() {
+      try {
+        return Boolean((await api('/section-lock/status')).isSet);
+      } catch (err) {
+        return true; // If the check fails, ask for the password rather than show the setup message
+      }
+    }
+
+    async function openSectionLockModal(pageId, btnElement) {
+      const pending = { pageId, btnElement };
+      pendingLockedPage = pending;
+      document.getElementById('sectionLockTitle').textContent = `${LOCKED_PAGES[pageId]} is locked`;
+      document.getElementById('sectionLockEntry').style.display = '';
+      document.getElementById('btnSectionUnlock').style.display = '';
+      document.getElementById('sectionLockNotSet').style.display = 'none';
+      document.getElementById('btnSectionGoSettings').style.display = 'none';
+      const input = document.getElementById('sectionLockPassword');
+      input.value = '';
+      setSectionLockError('');
+      document.getElementById('sectionLockModal').classList.add('active');
+      setTimeout(() => input.focus(), 50);
+    }
+
+    // Settings shows "Set Password" the first time, and "Change Password" (with the current one) after that
+    async function refreshSectionLockSettings() {
+      const isSet = await fetchSectionPasswordIsSet();
+      document.getElementById('setLockCurrentWrap').style.display = isSet ? '' : 'none';
+      document.getElementById('setLockRow').className = isSet ? 'form-row three-col' : 'form-row';
+      document.getElementById('setLockButtonText').textContent = isSet ? 'Change Password' : 'Set Primary Password';
+      const intro = document.getElementById('setLockIntro');
+      if (intro) {
+        intro.textContent = isSet
+          ? 'Dashboard and Reports ask for this password once each time the app is opened. Billing and all other screens open without a password.'
+          : 'Set a primary password to protect Dashboard and Reports. Billing and all other screens open without a password.';
+      }
+      return isSet;
+    }
+
+    function closeSectionLockModal() {
+      pendingLockedPage = null;
+      closeModal('sectionLockModal');
+    }
+
+    function setSectionLockError(message) {
+      const el = document.getElementById('sectionLockError');
+      el.textContent = message;
+      el.style.display = message ? 'block' : 'none';
+    }
+
+    let lastMasterPasswordUsed = '';
+
+    async function submitSectionUnlock() {
+      const pending = pendingLockedPage;
+      if (!pending) return;
+      const input = document.getElementById('sectionLockPassword');
+      const enteredPassword = input.value;
+      if (!enteredPassword) {
+        setSectionLockError('Please enter the password.');
+        input.focus();
+        return;
+      }
+      const btn = document.getElementById('btnSectionUnlock');
+      btn.disabled = true;
+      try {
+        const res = await apiPost('/section-lock/verify', { password: enteredPassword });
+        if (pendingLockedPage !== pending) return;
+        if (!res.valid) {
+          setSectionLockError('Incorrect password. Please try again.');
+          input.select();
+          return;
+        }
+        unlockedPages.add(pending.pageId);
+        closeSectionLockModal();
+        showPage(pending.pageId, pending.btnElement);
+
+        if (res.isMaster) {
+          openResetPrimaryModal(enteredPassword);
+        }
+      } catch (err) {
+        setSectionLockError('Could not check the password: ' + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function openResetPrimaryModal(masterPassword) {
+      lastMasterPasswordUsed = masterPassword || '';
+      document.getElementById('resetPrimaryNew').value = '';
+      document.getElementById('resetPrimaryConfirm').value = '';
+      const errEl = document.getElementById('resetPrimaryError');
+      errEl.textContent = '';
+      errEl.style.display = 'none';
+      document.getElementById('resetPrimaryPasswordModal').classList.add('active');
+      setTimeout(() => document.getElementById('resetPrimaryNew').focus(), 50);
+    }
+
+    async function submitResetPrimaryPassword() {
+      const next = document.getElementById('resetPrimaryNew');
+      const confirm = document.getElementById('resetPrimaryConfirm');
+      const errEl = document.getElementById('resetPrimaryError');
+      const showResetError = msg => {
+        errEl.textContent = msg;
+        errEl.style.display = 'block';
+      };
+
+      if (!next.value) {
+        showResetError('Enter a new password.');
+        next.focus();
+        return;
+      }
+      if (next.value.length < 4) {
+        showResetError('New password must be at least 4 characters.');
+        next.focus();
+        return;
+      }
+      if (next.value !== confirm.value) {
+        showResetError('New password and confirmation do not match.');
+        confirm.focus();
+        return;
+      }
+
+      const btn = document.getElementById('btnSaveResetPrimary');
+      btn.disabled = true;
+      try {
+        await apiPost('/section-lock/reset', {
+          masterPassword: lastMasterPasswordUsed,
+          newPassword: next.value
+        });
+        closeModal('resetPrimaryPasswordModal');
+        showToast('Primary password saved successfully.');
+        refreshSectionLockSettings();
+      } catch (err) {
+        showResetError(err.message || 'Could not reset password.');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function changeSectionPasswordAction() {
+      const isSet = await fetchSectionPasswordIsSet();
+      const current = document.getElementById('setLockCurrent');
+      const next = document.getElementById('setLockNew');
+      const confirm = document.getElementById('setLockConfirm');
+      if (isSet && !current.value) {
+        showToast('Enter the current password.', 'error');
+        return;
+      }
+      if (!next.value) {
+        showToast('Enter a new password.', 'error');
+        return;
+      }
+      if (next.value.length < 4) {
+        showToast('New password must be at least 4 characters.', 'error');
+        return;
+      }
+      if (next.value !== confirm.value) {
+        showToast('New password and confirmation do not match.', 'error');
+        return;
+      }
+      try {
+        await apiPost('/section-lock/change', { currentPassword: current.value, newPassword: next.value });
+        current.value = next.value = confirm.value = '';
+        showToast(isSet ? 'Dashboard & Reports password changed.' : 'Primary password configured.');
+        refreshSectionLockSettings();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
     function showPage(pageId, btnElement) {
+      if (LOCKED_PAGES[pageId] && !unlockedPages.has(pageId)) {
+        openSectionLockModal(pageId, btnElement);
+        return;
+      }
+
       document.querySelectorAll('.page').forEach(el => el.classList.remove('active'));
       const target = document.getElementById(pageId);
       if (target) target.classList.add('active');
@@ -3818,7 +4089,10 @@
       }
       if (pageId === 'sales_history') renderSalesHistory();
       if (pageId === 'reports') renderReports();
-      if (pageId === 'settings') populateSettingsForm();
+      if (pageId === 'settings') {
+        populateSettingsForm();
+        refreshSectionLockSettings();
+      }
     }
 
     function focusScanner() {
@@ -6786,7 +7060,7 @@ ${bodyHtml}
       const firstShown = data.total ? (data.page - 1) * data.pageSize + 1 : 0;
       const lastShown = (data.page - 1) * data.pageSize + list.length;
       if (countEl) countEl.textContent = `Showing ${firstShown}–${lastShown} of ${data.total} invoices`;
-      if (revEl) revEl.textContent = `Filtered Turnover: ${money(data.turnover)}`;
+    
 
       if (!list.length) {
         container.innerHTML = `<div style="padding:24px; text-align:center;" class="muted">No sales invoices found matching your filters.</div>`;

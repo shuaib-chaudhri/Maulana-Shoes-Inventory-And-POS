@@ -105,7 +105,8 @@ async function measure(label, actionJs, doneJs = 'true', timeoutMs = 120000) {
 }
 
 const NAV = { dashboard: 0, products: 1, inventory: 2, billing: 3, barcode_labels: 4, barcodes: 5, sales_history: 6, reports: 7 };
-const show = page => `showPage('${page}', document.querySelectorAll('nav.sidebar-nav button')[${NAV[page]}]);`;
+// Dashboard and Reports are password-locked; these runs time rendering, so both are unlocked up front
+const show = page => `unlockedPages.add('dashboard'); unlockedPages.add('reports'); showPage('${page}', document.querySelectorAll('nav.sidebar-nav button')[${NAV[page]}]);`;
 const rows = sel => `document.querySelectorAll('${sel}').length > 0`;
 
 async function run() {

@@ -95,6 +95,7 @@ function apiMiddleware(req, res, next) {
   if (get('/api/pos/sale', () => db.getSale(query.id))) return undefined;
   if (get('/api/pos/report-dataset', () => db.getReportDataset())) return undefined;
   if (get('/api/pos/system-storage-status', () => db.getSystemStorageInfo())) return undefined;
+  if (get('/api/pos/section-lock/status', () => db.getSectionLockStatus())) return undefined;
 
   if (post('/api/pos/pieces-by-ids', body => db.getPiecesByIds(body.ids))) return undefined;
   if (post('/api/pos/used-piece-codes', body => db.getUsedPieceCodes(body))) return undefined;
@@ -108,6 +109,9 @@ function apiMiddleware(req, res, next) {
   if (post('/api/pos/cancel-sale', body => db.cancelSale(body.saleId))) return undefined;
   if (post('/api/pos/create-box', body => db.createBox(body))) return undefined;
   if (post('/api/pos/settings', body => db.updateSettings(body))) return undefined;
+  if (post('/api/pos/section-lock/verify', body => db.verifySectionPassword(body.password))) return undefined;
+  if (post('/api/pos/section-lock/change', body => db.changeSectionPassword(body))) return undefined;
+  if (post('/api/pos/section-lock/reset', body => db.resetSectionPassword(body))) return undefined;
 
   // Backups
   if (url === '/api/pos/export-backup' && req.method === 'GET') {

@@ -8,6 +8,7 @@ const supabaseSync = require('./supabaseSync.cjs');
 const barcodeIds = require('./barcodeIds.cjs');
 const migration = require('./migration.cjs');
 const search = require('./searchIndex.cjs');
+const sectionLock = require('./sectionLock.cjs');
 const { SCHEMA_SQL, SCHEMA_VERSION, ENTITIES, encodeRecord, decodeRow, insertSql, updateSql } = require('./sqliteSchema.cjs');
 
 const isElectron = Boolean(process.versions.electron);
@@ -1083,6 +1084,25 @@ function updateSettings(incoming) {
   return writeResult();
 }
 
+function getSectionLockStatus() {
+  return sectionLock.status(getDb());
+}
+
+function verifySectionPassword(password) {
+  return sectionLock.verify(getDb(), password);
+}
+
+function changeSectionPassword(body) {
+  const { currentPassword, newPassword } = body || {};
+  return sectionLock.change(getDb(), currentPassword, newPassword);
+}
+
+function resetSectionPassword(body) {
+  const masterPassword = (body && (body.masterPassword || body.currentPassword)) || '';
+  const newPassword = body && body.newPassword;
+  return sectionLock.resetPrimary(getDb(), masterPassword, newPassword);
+}
+
 /**
  * Restores a JSON backup: replaces the store in one transaction, verified before it commits. Sections
  * the file does not contain are kept. The API layer takes a SQLite backup of the current data first.
@@ -1218,6 +1238,10 @@ module.exports = {
   cancelSale,
   createBox,
   updateSettings,
+  getSectionLockStatus,
+  verifySectionPassword,
+  changeSectionPassword,
+  resetSectionPassword,
   replaceAll,
   backupDatabase,
   getSystemStorageInfo,

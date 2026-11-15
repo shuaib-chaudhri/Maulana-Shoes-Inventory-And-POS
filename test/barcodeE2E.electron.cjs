@@ -144,6 +144,20 @@ async function settle(ms = 120) {
 }
 const nav = (page, index) => js(`showPage('${page}', document.querySelectorAll('nav.sidebar-nav button')[${index}]); true`).then(() => settle(200));
 const apiGet = p => js(`fetch('/api/pos${p}').then(r => r.json())`);
+const apiPostRaw = (p, body) => js(`fetch('/api/pos${p}', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))} }).then(async r => ({ status: r.status, body: await r.json() }))`);
+const FIRST_LOCK_PASSWORD = 'first-pass';
+const NEW_LOCK_PASSWORD = 'Shop@2026';
+// The page that is showing, the sidebar button marked active, and the state of the password box
+const screenState = () => js(`({ page: [...document.querySelectorAll('.page.active')].map(e => e.id).join(','), nav: (document.querySelector('nav.sidebar-nav button.active') || {}).innerText || '', modal: document.getElementById('sectionLockModal').classList.contains('active'), error: document.getElementById('sectionLockError').style.display !== 'none' ? document.getElementById('sectionLockError').textContent : '' })`);
+const clickNav = index => js(`document.querySelectorAll('nav.sidebar-nav button')[${index}].click(); true`).then(() => settle(150));
+const closeLock = () => js(`closeSectionLockModal(); true`);
+// Clicks a sidebar button and, in the password box that opens, types the password and presses Unlock
+async function openLocked(index, password) {
+  await clickNav(index);
+  await js(`document.getElementById('sectionLockPassword').value = ${JSON.stringify(password)}; document.getElementById('btnSectionUnlock').click(); true`);
+  await settle(400);
+  return screenState();
+}
 const bill = () => js(`currentBill.map(it => ({ piece_id: it.piece_id, variant_id: it.variant_id, size: it.size, is_return: it.is_return, amount: it.amount, name: it.name }))`);
 const clearBill = () => js(`currentBill = []; setBillingScanMode(false); renderBill(); document.getElementById('scanId').value = ''; focusScanner(); true`);
 const variantBarcode = async id => (await apiGet('/scan?code=' + encodeURIComponent((await apiGet('/products?q=' + id.split('-V')[0] + '&limit=1')) && id.split('-V')[0] + 'BLK' + id.split('-V')[1]))).data.variants.find(v => v.id === id).barcodeId;
@@ -271,6 +285,176 @@ async function runMain() {
     assert.ok(r.pieces <= 100, `${r.pieces} pieces in memory`);
     assert.ok(r.products <= 100, `${r.products} products in memory`);
   });
+  console.log('\nStart page and Dashboard / Reports password');
+  await test('the app opens on Billing, with Billing marked in the sidebar and the scanner focused', async () => {
+    const r = await screenState();
+    assert.strictEqual(r.page, 'billing');
+    assert.ok(/Billing/.test(r.nav), r.nav);
+    assert.strictEqual(r.modal, false);
+    assert.strictEqual(await js(`document.activeElement && document.activeElement.id`), 'scanId');
+  });
+  await test('before primary password is set, Dashboard and Reports stay locked; master password admin is valid', async () => {
+    assert.strictEqual((await apiGet('/section-lock/status')).isSet, false);
+    for (const index of [0, 7]) {
+      await clickNav(index);
+      const r = await screenState();
+      assert.strictEqual(r.modal, true, `button ${index}`);
+      assert.strictEqual(r.page, 'billing', `button ${index}`);
+      const v = await js(`({ entry: getComputedStyle(document.getElementById('sectionLockEntry')).display, unlock: getComputedStyle(document.getElementById('btnSectionUnlock')).display })`);
+      assert.strictEqual(v.entry, 'block');
+      assert.notStrictEqual(v.unlock, 'none');
+      if (index === 0) fs.writeFileSync(path.join(ARTIFACTS, 'section-lock-not-set.png'), (await win.webContents.capturePage()).toPNG());
+      await closeLock();
+    }
+    // Master password admin is valid; other guesses fail
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: 'admin' })).body.valid, true);
+    for (const guess of ['1234', '0000', 'password']) {
+      assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: guess })).body.valid, false, guess);
+    }
+  });
+  await test('first time: Settings opens showing Set Primary Password with no current-password field', async () => {
+    await nav('settings', 8);
+    await settle(400);
+    const r = await screenState();
+    assert.strictEqual(r.modal, false);
+    assert.strictEqual(r.page, 'settings');
+    const v = await js(`({ current: getComputedStyle(document.getElementById('setLockCurrentWrap')).display, button: document.getElementById('setLockButtonText').textContent, row: document.getElementById('setLockRow').className })`);
+    assert.deepStrictEqual(v, { current: 'none', button: 'Set Primary Password', row: 'form-row' });
+    await js(`document.getElementById('setLockNew').scrollIntoView({ block: 'center' }); true`);
+    await settle(200);
+    fs.writeFileSync(path.join(ARTIFACTS, 'section-lock-settings-first.png'), (await win.webContents.capturePage()).toPNG());
+  });
+  await test('first time: the password is set with only New and Confirm; then the form becomes Change Password', async () => {
+    await js(`document.getElementById('setLockNew').value = ${JSON.stringify(FIRST_LOCK_PASSWORD)}; document.getElementById('setLockConfirm').value = 'mismatch'; changeSectionPasswordAction(); true`);
+    await settle(300);
+    assert.strictEqual((await apiGet('/section-lock/status')).isSet, false, 'a mismatched confirmation must not set it');
+    await js(`document.getElementById('setLockConfirm').value = ${JSON.stringify(FIRST_LOCK_PASSWORD)}; changeSectionPasswordAction(); true`);
+    await settle(500);
+    assert.strictEqual((await apiGet('/section-lock/status')).isSet, true);
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: FIRST_LOCK_PASSWORD })).body.valid, true);
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: 'admin' })).body.valid, true);
+    const v = await js(`({ current: getComputedStyle(document.getElementById('setLockCurrentWrap')).display, button: document.getElementById('setLockButtonText').textContent, row: document.getElementById('setLockRow').className, cleared: document.getElementById('setLockNew').value === '' })`);
+    assert.deepStrictEqual(v, { current: 'block', button: 'Change Password', row: 'form-row three-col', cleared: true });
+    // Once set, the API no longer accepts a change without the current password
+    const res = await apiPostRaw('/section-lock/change', { newPassword: 'sneaky-pass' });
+    assert.strictEqual(res.status, 400);
+    assert.strictEqual(res.body.error, 'Current password is incorrect.');
+    await clickNav(3);
+  });
+  await test('Dashboard asks for a password and does not open behind the box', async () => {
+    await clickNav(0);
+    const r = await screenState();
+    assert.strictEqual(r.modal, true);
+    assert.strictEqual(r.page, 'billing');
+    assert.strictEqual(await js(`document.getElementById('sectionLockTitle').textContent`), 'Dashboard is locked');
+    assert.strictEqual(await js(`document.activeElement.id`), 'sectionLockPassword');
+    await js(`document.getElementById('sectionLockPassword').value = 'x'; submitSectionUnlock(); true`);
+    await settle(400);
+    fs.writeFileSync(path.join(ARTIFACTS, 'section-lock-modal.png'), (await win.webContents.capturePage()).toPNG());
+    await closeLock();
+  });
+  await test('Reports asks for a password', async () => {
+    await clickNav(7);
+    const r = await screenState();
+    assert.strictEqual(r.modal, true);
+    assert.strictEqual(r.page, 'billing');
+    assert.strictEqual(await js(`document.getElementById('sectionLockTitle').textContent`), 'Reports is locked');
+    await closeLock();
+  });
+  await test('an empty or wrong password unlocks neither section and shows an error', async () => {
+    for (const index of [0, 7]) {
+      let r = await openLocked(index, '');
+      assert.strictEqual(r.modal, true);
+      assert.strictEqual(r.page, 'billing');
+      assert.strictEqual(r.error, 'Please enter the password.');
+      await closeLock();
+      r = await openLocked(index, 'wrong-password');
+      assert.strictEqual(r.modal, true, `button ${index}`);
+      assert.strictEqual(r.page, 'billing', `button ${index}`);
+      assert.strictEqual(r.error, 'Incorrect password. Please try again.');
+      await closeLock();
+    }
+  });
+  await test('direct calls to showPage cannot open a locked section; Cancel leaves Billing as it was', async () => {
+    for (const call of [`showPage('dashboard', null)`, `showPage('reports')`]) {
+      await js(`${call}; true`);
+      await settle(150);
+      const r = await screenState();
+      assert.strictEqual(r.page, 'billing', call);
+      assert.strictEqual(r.modal, true, call);
+      await closeLock();
+    }
+    assert.strictEqual((await screenState()).page, 'billing');
+  });
+  await test('the correct password opens Dashboard; pressing Enter submits', async () => {
+    await clickNav(0);
+    await js(`(() => { const i = document.getElementById('sectionLockPassword'); i.value = ${JSON.stringify(FIRST_LOCK_PASSWORD)}; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); })(); true`);
+    await settle(400);
+    const r = await screenState();
+    assert.strictEqual(r.modal, false);
+    assert.strictEqual(r.page, 'dashboard');
+    assert.ok(/Dashboard/.test(r.nav), r.nav);
+  });
+  await test('unlocking Dashboard does not unlock Reports', async () => {
+    await clickNav(7);
+    const r = await screenState();
+    assert.strictEqual(r.modal, true);
+    assert.strictEqual(r.page, 'dashboard');
+    await closeLock();
+  });
+  await test('Billing and the other screens never ask for the password', async () => {
+    for (const index of [3, 1, 2, 4, 5, 6, 8, 3]) {
+      await clickNav(index);
+      assert.strictEqual((await screenState()).modal, false, `button ${index}`);
+    }
+    assert.strictEqual((await screenState()).page, 'billing');
+  });
+  await test('once unlocked, Dashboard opens again without the password this session', async () => {
+    await clickNav(0);
+    const r = await screenState();
+    assert.strictEqual(r.modal, false);
+    assert.strictEqual(r.page, 'dashboard');
+  });
+  await test('changing the password needs the current one; wrong current, short or mismatched input is refused', async () => {
+    let res = await apiPostRaw('/section-lock/change', { currentPassword: 'nope', newPassword: NEW_LOCK_PASSWORD });
+    assert.strictEqual(res.status, 400);
+    assert.strictEqual(res.body.error, 'Current password is incorrect.');
+    res = await apiPostRaw('/section-lock/change', { currentPassword: FIRST_LOCK_PASSWORD, newPassword: '12' });
+    assert.strictEqual(res.status, 400);
+    // Through the Settings form, as the owner would
+    await nav('settings', 8);
+    await js(`document.getElementById('setLockNew').scrollIntoView({ block: 'center' }); true`);
+    await settle(200);
+    fs.writeFileSync(path.join(ARTIFACTS, 'section-lock-settings.png'), (await win.webContents.capturePage()).toPNG());
+    await js(`document.getElementById('setLockCurrent').value = ${JSON.stringify(FIRST_LOCK_PASSWORD)}; document.getElementById('setLockNew').value = ${JSON.stringify(NEW_LOCK_PASSWORD)}; document.getElementById('setLockConfirm').value = 'mismatch'; changeSectionPasswordAction(); true`);
+    await settle(300);
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: FIRST_LOCK_PASSWORD })).body.valid, true, 'a mismatched confirmation must not change it');
+    await js(`document.getElementById('setLockConfirm').value = ${JSON.stringify(NEW_LOCK_PASSWORD)}; changeSectionPasswordAction(); true`);
+    await settle(400);
+    assert.strictEqual(await js(`document.getElementById('setLockNew').value`), '', 'fields are cleared after a change');
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: FIRST_LOCK_PASSWORD })).body.valid, false);
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: NEW_LOCK_PASSWORD })).body.valid, true);
+    assert.strictEqual((await apiPostRaw('/section-lock/verify', { password: 'admin' })).body.valid, true);
+  });
+  await test('the password is kept only as a hash, and never in backups', async () => {
+    const backup = JSON.stringify(await apiGet('/export-backup'));
+    assert.ok(!backup.includes(NEW_LOCK_PASSWORD) && !backup.includes('section_lock'), 'the backup must not carry the password');
+    const raw = fs.readdirSync(DATA_DIR).filter(f => /\.sqlite/.test(f)).map(f => fs.readFileSync(path.join(DATA_DIR, f)).toString('latin1')).join('');
+    assert.ok(raw.length > 0, 'expected the database files');
+    assert.ok(!raw.includes(NEW_LOCK_PASSWORD), 'plain password found in the database files');
+  });
+  await test('the new password unlocks Reports; the old one no longer does', async () => {
+    await clickNav(3);
+    let r = await openLocked(7, FIRST_LOCK_PASSWORD);
+    assert.strictEqual(r.page, 'billing');
+    assert.strictEqual(r.error, 'Incorrect password. Please try again.');
+    await closeLock();
+    r = await openLocked(7, NEW_LOCK_PASSWORD);
+    assert.strictEqual(r.modal, false);
+    assert.strictEqual(r.page, 'reports');
+  });
+
+  await nav('dashboard', 0);
   await test('dashboard shows store-wide figures, not just what is loaded', async () => {
     await js(`setDashboardTimeframe('all', null); true`);
     await settle(200);
@@ -909,6 +1093,30 @@ async function runRestart() {
     assert.strictEqual(state.inventory_items.length, expected.pieces);
     assert.deepStrictEqual(state.variants.map(v => v.barcodeId), expected.ids);
     assert.strictEqual(state.settings.storeName, 'Maulana Shoes Solapur');
+  });
+  await test('after a restart the app opens on Billing again', async () => {
+    const r = await screenState();
+    assert.strictEqual(r.page, 'billing');
+    assert.ok(/Billing/.test(r.nav), r.nav);
+    assert.strictEqual(r.modal, false);
+  });
+  await test('after a restart Dashboard and Reports are locked again', async () => {
+    for (const index of [0, 7]) {
+      await clickNav(index);
+      const r = await screenState();
+      assert.strictEqual(r.modal, true, `button ${index}`);
+      assert.strictEqual(r.page, 'billing', `button ${index}`);
+      await closeLock();
+    }
+  });
+  await test('the changed password survived the restart and still unlocks both', async () => {
+    let r = await openLocked(0, FIRST_LOCK_PASSWORD);
+    assert.strictEqual(r.page, 'billing');
+    await closeLock();
+    r = await openLocked(0, NEW_LOCK_PASSWORD);
+    assert.strictEqual(r.page, 'dashboard');
+    r = await openLocked(7, NEW_LOCK_PASSWORD);
+    assert.strictEqual(r.page, 'reports');
   });
   await test('the app works straight away: a scan and a sale', async () => {
     await nav('billing', 3);
