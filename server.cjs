@@ -75,7 +75,8 @@ function startServer(port = 3000) {
               res.statusCode = 500;
               return res.end(`Server Error: ${readErr.code}`);
             }
-            res.writeHead(200, { 'Content-Type': contentType });
+            // Revalidated on every load, so an updated app never shows the previous version's screens
+            res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
             res.end(content);
           });
         });

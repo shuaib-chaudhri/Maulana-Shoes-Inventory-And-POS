@@ -9,6 +9,7 @@ const barcodeIds = require('./barcodeIds.cjs');
 const migration = require('./migration.cjs');
 const search = require('./searchIndex.cjs');
 const sectionLock = require('./sectionLock.cjs');
+const changeFeed = require('./changeFeed.cjs');
 const { SCHEMA_SQL, SCHEMA_VERSION, ENTITIES, encodeRecord, decodeRow, insertSql, updateSql } = require('./sqliteSchema.cjs');
 
 const isElectron = Boolean(process.versions.electron);
@@ -215,6 +216,10 @@ function getBootstrapData() {
   return { success: true, data: getFullState() };
 }
 
+function getCategories() {
+  return stmt('SELECT DISTINCT category FROM products WHERE category IS NOT NULL').all().map(r => r.category);
+}
+
 function getAppBootstrap() {
   getDb();
   return {
@@ -222,7 +227,8 @@ function getAppBootstrap() {
     data: {
       settings: getSettings(),
       boxes: decodeAll('boxes', stmt(`SELECT * FROM boxes ORDER BY ${ENTITIES.boxes.order}`).all()),
-      categories: stmt('SELECT DISTINCT category FROM products WHERE category IS NOT NULL').all().map(r => r.category),
+      categories: getCategories(),
+      change: changeFeed.current(),
       salesCount: stmt('SELECT COUNT(*) AS c FROM sales').get().c,
       productCount: stmt('SELECT COUNT(*) AS c FROM products').get().c,
       pieceCount: stmt('SELECT COUNT(*) AS c FROM inventory_pieces').get().c,
@@ -925,11 +931,14 @@ function getDashboard({ timeframe = 'today' } = {}) {
 // Writes. Every multi-step change is one transaction.
 // ---------------------------------------------------------------------------------------------
 
+// Every write to the store returns through here, after its transaction has committed
 function writeResult(extra = {}) {
   return {
     success: true,
     data: {
+      change: changeFeed.recordChange(),
       settings: getSettings(),
+      categories: getCategories(),
       salesCount: stmt('SELECT COUNT(*) AS c FROM sales').get().c,
       pieceCount: stmt('SELECT COUNT(*) AS c FROM inventory_pieces').get().c,
       boxes: decodeAll('boxes', stmt(`SELECT * FROM boxes ORDER BY ${ENTITIES.boxes.order}`).all()),

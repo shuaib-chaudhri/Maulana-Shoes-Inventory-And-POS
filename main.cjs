@@ -21,6 +21,10 @@ function getResolvedDataDir() {
 
 const userDataPath = getResolvedDataDir();
 process.env.USER_DATA_PATH = userDataPath;
+if (process.env.MAULANA_POS_DATA_DIR) {
+  // The single-instance lock below belongs to this folder, so a copy can run beside the real store
+  app.setPath('userData', path.join(userDataPath, 'chromium-profile'));
+}
 
 const logPath = path.join(userDataPath, 'app.log');
 function logMsg(msg) {
@@ -46,6 +50,14 @@ process.on('unhandledRejection', (reason) => {
 logMsg(`Starting Maulana Shoes POS. isPackaged=${app.isPackaged}`);
 logMsg(`Using persistence directory: ${userDataPath}`);
 
+// One running copy per store. Without this, every extra launch opened another window that borrowed the
+// first copy's server, showed its own outdated data, and stopped working when the first copy was closed.
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) {
+  logMsg('Maulana Shoes POS is already running; showing its window instead of starting again.');
+  app.quit();
+}
+
 const thermalPrinter = require('./server/thermalPrinter.cjs');
 
 async function getSystemPrinters() {
@@ -70,6 +82,7 @@ ipcMain.handle('printer:getPrinters', async () => {
 });
 
 ipcMain.handle('printer:printThermal', async (event, { html, printerName }) => {
+  let printWin = null;
   try {
     logMsg(`[ThermalPrint] Request received for printer: "${printerName}"`);
     const installed = await getSystemPrinters();
@@ -82,7 +95,7 @@ ipcMain.handle('printer:printThermal', async (event, { html, printerName }) => {
     const matchedPrinter = validation.matchedPrinter;
     logMsg(`[ThermalPrint] Target printer confirmed: "${matchedPrinter.name}". Preparing print window...`);
 
-    const printWin = new BrowserWindow({
+    printWin = new BrowserWindow({
       show: false,
       width: 300,
       height: 200,
@@ -112,6 +125,8 @@ ipcMain.handle('printer:printThermal', async (event, { html, printerName }) => {
     });
   } catch (err) {
     logMsg(`[ThermalPrint] Exception during print execution: ${err.message}`);
+    // A hidden window left behind would keep the app running after it is closed
+    try { if (printWin && !printWin.isDestroyed()) printWin.close(); } catch (e) {}
     return { success: false, error: err.message };
   }
 });
@@ -211,6 +226,18 @@ ipcMain.handle('printer:exportPdf', async (event, { html, outputPath }) => {
 const { startServer } = require('./server.cjs');
 
 let mainWindow = null;
+
+// Shows the window, opening it if there is none. Launches that arrive while it is opening share it.
+let windowOpening = null;
+function showMainWindow() {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return;
+  }
+  if (!windowOpening) windowOpening = createWindow().finally(() => { windowOpening = null; });
+}
 
 async function createWindow() {
   // Port the POS server actually runs on; 3000 unless another program already holds it
@@ -459,10 +486,17 @@ ipcMain.handle('updater:checkNow', async () => {
   }
 });
 
-app.whenReady().then(async () => {
-  setupAutoUpdater();
-  await createWindow();
-});
+if (isFirstInstance) {
+  app.on('second-instance', () => {
+    logMsg('Second launch: showing the window that is already open.');
+    app.whenReady().then(showMainWindow);
+  });
+
+  app.whenReady().then(() => {
+    setupAutoUpdater();
+    showMainWindow();
+  });
+}
 
 // Checkpoints the WAL and releases the database file cleanly
 app.on('will-quit', () => {
@@ -480,7 +514,5 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
+  if (BrowserWindow.getAllWindows().length === 0) showMainWindow();
 });

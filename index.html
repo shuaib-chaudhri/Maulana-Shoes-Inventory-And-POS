@@ -3533,7 +3533,7 @@
     // Database service access
     // ------------------------------------------------------------------------------------------
     async function api(path, options) {
-      const resp = await fetch('/api/pos' + path, options);
+      const resp = await fetch('/api/pos' + path, { cache: 'no-store', ...options });
       const res = await resp.json().catch(() => null);
       if (!resp.ok || !res || res.success === false) {
         if (res && res.blocked) showDatabaseBlocked(res);
@@ -3603,15 +3603,97 @@
       mergeStock(data);
     }
 
+    // ------------------------------------------------------------------------------------------
+    // Keeping the screen in step with the database
+    //
+    // Every write, from any screen, goes through applyWriteResult, and a write made by another window
+    // arrives through the change feed. Both end in refreshAfterDataChange, so a screen never has to
+    // know which actions affect it, and an action never has to list the screens it affects.
+    // ------------------------------------------------------------------------------------------
+
+    // The database revision this window shows. The epoch changes when the server restarts.
+    let dataChange = { epoch: null, revision: -1 };
+
+    function isAlreadyShown(change) {
+      return change.epoch === dataChange.epoch && change.revision <= dataChange.revision;
+    }
+
+    // Stores what every screen shares. Returns false if something newer has already been applied.
+    function applySharedState(data) {
+      if (data.change) {
+        if (data.change.epoch === dataChange.epoch && data.change.revision < dataChange.revision) return false;
+        dataChange = data.change;
+      }
+      if (data.settings) settings = { ...settings, ...data.settings };
+      if (data.boxes) boxes = data.boxes;
+      if (data.categories) knownCategories = data.categories;
+      if (data.salesCount !== undefined) salesCount = data.salesCount;
+      if (data.pieceCount !== undefined) totalPieceCount = data.pieceCount;
+      if (selectedBoxIdForInspection && !boxes.some(b => b.id === selectedBoxIdForInspection)) selectedBoxIdForInspection = null;
+      labelFiltersCache = null;
+      reportData = null;
+      applySettingsToUI();
+      populateBoxSelect();
+      return true;
+    }
+
+    // What each screen loads from the database. Used on opening it and after every change.
+    const PAGE_LOADERS = {
+      dashboard: () => updateDashboard(),
+      products: () => renderProducts(),
+      inventory: () => renderInventory(),
+      // The bill's rows are left alone, because the cashier may be typing in one of them
+      billing: () => { renderBillTotals(); renderQuickCatalog(); },
+      barcode_labels: () => renderBarcodeLabelsPage(),
+      barcodes: () => { renderBoxesListView(); renderBoxBarcodeView(); },
+      sales_history: () => renderSalesHistory('stay'),
+      reports: () => renderReports()
+    };
+
+    // Reloads the screen that is showing. The others load from the database when they are opened.
+    function refreshAfterDataChange() {
+      const active = document.querySelector('.page.active');
+      if (active && PAGE_LOADERS[active.id]) PAGE_LOADERS[active.id]();
+      if (document.getElementById('searchProductModal').classList.contains('active')) renderModalSearchResults();
+      if (document.getElementById('productDetailModal').classList.contains('active')) openProductDetailModal(detailProductId, true);
+    }
+
     // Applies what every write returns
     function applyWriteResult(data) {
       if (!data) return;
-      if (data.settings) settings = { ...settings, ...data.settings };
-      if (data.boxes) boxes = data.boxes;
-      if (data.salesCount !== undefined) salesCount = data.salesCount;
-      if (data.pieceCount !== undefined) totalPieceCount = data.pieceCount;
-      labelFiltersCache = null;
+      applySharedState(data);
+      refreshAfterDataChange();
       scheduleLinkedFolderBackup();
+    }
+
+    // Changes made by another window of this store. This window's own writes are already on screen by
+    // the time the delay is over, and are skipped.
+    function connectChangeFeed() {
+      const feed = new EventSource('/api/pos/changes');
+      feed.onmessage = (e) => {
+        const change = JSON.parse(e.data);
+        debounceCall('changeFeed', async () => {
+          if (isAlreadyShown(change)) return;
+          try {
+            if (applySharedState(await api('/bootstrap'))) refreshAfterDataChange();
+          } catch (err) {
+            console.warn('Could not load a change made in another window:', err);
+          }
+        }, 150);
+      };
+    }
+
+    // Rebuilds a category filter when the categories in use change, keeping the selection
+    function populateCategoryFilter(selectId, categories) {
+      const select = document.getElementById(selectId);
+      if (!select) return;
+      const wanted = Array.from(new Set([...PRODUCT_CATEGORIES, ...categories.filter(Boolean)])).sort();
+      const shown = Array.from(select.options).slice(1).map(o => o.value);
+      if (wanted.join('\n') === shown.join('\n')) return;
+      const selected = select.value;
+      select.length = 1; // The first option is "all categories"
+      wanted.forEach(c => select.add(new Option(c, c)));
+      if (wanted.includes(selected)) select.value = selected;
     }
 
     function isPageActive(pageId) {
@@ -3633,19 +3715,33 @@
       labels: { token: 0, items: [], total: 0, signature: null },
       catalog: { token: 0, items: [], total: 0, signature: null }
     };
+    const LIST_PAGES = { products: 'products', inventory: 'inventory', labels: 'barcode_labels', catalog: 'billing' };
     const loadMoreObservers = {};
 
     // Loads the next batch, or (re)loads from the top. Re-rendering the same query keeps as many rows
-    // as were already showing. Returns null if a newer request has overtaken this one.
+    // as were already showing. Returns null if a newer request has overtaken this one, or its screen has
+    // been left: the working set then belongs to another screen.
     async function loadListBatch(key, signature, append, fetchPage, itemsOf) {
       const st = listStates[key];
+      // Taking over from a reload would discard the change it is bringing. It adds "Load more" again.
+      if (append && st.reloading) return null;
       const token = ++st.token;
+      st.reloading = !append;
       const batch = LIST_BATCH[key];
       const sameQuery = st.signature === signature;
       const offset = append && sameQuery ? st.items.length : 0;
       const limit = append && sameQuery ? batch : Math.max(batch, sameQuery ? st.items.length : 0);
-      const data = await fetchPage(offset, limit);
+      let data;
+      try {
+        data = await fetchPage(offset, limit);
+      } catch (err) {
+        if (token !== st.token) return null;
+        st.reloading = false;
+        throw err;
+      }
       if (token !== st.token) return null;
+      st.reloading = false;
+      if (!isPageActive(LIST_PAGES[key])) return null;
       const incoming = itemsOf(data);
       if (offset === 0) {
         st.items = incoming;
@@ -3797,13 +3893,7 @@
       // Only what startup needs. Lists, sales and reports are fetched by the screen that shows them.
       try {
         const res = await api('/bootstrap');
-        boxes = res.boxes || [];
-        knownCategories = res.categories || [];
-        salesCount = res.salesCount || 0;
-        totalPieceCount = res.pieceCount || 0;
-        if (res.settings && Object.keys(res.settings).length > 0) {
-          settings = { ...settings, ...res.settings };
-        }
+        applySharedState(res);
         isServerConnected = true;
         updateDbStatus(true);
         if (res.quarantined) {
@@ -3817,12 +3907,11 @@
         return;
       }
 
-      applySettingsToUI();
       populateSettingsForm();
-      populateBoxSelect();
       // Every launch opens on Billing; Dashboard and Reports stay locked until their password is entered
       showPage('billing', document.querySelectorAll('nav.sidebar-nav button')[3]);
       setupGlobalKeyShortcuts();
+      connectChangeFeed();
       fetchSystemStorageStatus();
       updateSystemStorageUI();
 
@@ -4074,21 +4163,12 @@
       // The Reports data is the one large thing the renderer ever holds; let it go on leaving
       if (pageId !== 'reports') reportData = null;
 
-      if (pageId === 'dashboard') updateDashboard();
-      if (pageId === 'products') renderProducts();
-      if (pageId === 'inventory') renderInventory();
+      if (pageId === 'sales_history') salesHistoryPage = 1;
       if (pageId === 'billing') {
         renderBill();
-        renderQuickCatalog();
         setTimeout(focusScanner, 50);
       }
-      if (pageId === 'barcode_labels') renderBarcodeLabelsPage();
-      if (pageId === 'barcodes') {
-        renderBoxesListView();
-        renderBoxBarcodeView();
-      }
-      if (pageId === 'sales_history') renderSalesHistory();
-      if (pageId === 'reports') renderReports();
+      if (PAGE_LOADERS[pageId]) PAGE_LOADERS[pageId]();
       if (pageId === 'settings') {
         populateSettingsForm();
         refreshSectionLockSettings();
@@ -4240,9 +4320,10 @@
         d = await api('/dashboard?' + queryString({ timeframe: dashboardTimeframe }));
       } catch (err) {
         console.warn('Dashboard could not load:', err);
+        if (token === dashboardToken) showToast('Could not load the dashboard: ' + err.message, 'error');
         return;
       }
-      if (token !== dashboardToken) return;
+      if (token !== dashboardToken || !isPageActive('dashboard')) return;
       dashboardData = d;
       setWorkingSet({ products: d.products, stock: d.stock, boxCounts: d.boxCounts });
 
@@ -4874,6 +4955,19 @@
 
     async function saveProductAction() {
       if (isSaving) return;
+      isSaving = true;
+      try {
+        await saveProductForm();
+      } catch (err) {
+        // The whole save was rolled back: do not report success or change anything on screen
+        console.error('save-product failed:', err);
+        showToast(`Product NOT saved — database error: ${err.message}`, 'error');
+      } finally {
+        isSaving = false;
+      }
+    }
+
+    async function saveProductForm() {
       const id = document.getElementById('pId').value;
       const name = document.getElementById('pName').value.trim();
       const brand = document.getElementById('pBrand').value.trim();
@@ -4893,7 +4987,6 @@
         return;
       }
 
-      isSaving = true;
       if (!formVariantCodes) await loadFormContext(id || null);
       const variants = formBundle.variants;
       const inventory_items = formBundle.pieces;
@@ -4989,17 +5082,10 @@
 
         const variantSeqMap = {};
         // Piece codes/barcodes and ids must stay unique across all pieces (including sold ones)
-        let usedPieces;
-        try {
-          usedPieces = await apiPost('/used-piece-codes', {
-            variantCodes: mappedVariants.map(v => v.variant_code),
-            variantIds: mappedVariants.map(v => v.id)
-          });
-        } catch (err) {
-          showToast(`Product NOT saved — database error: ${err.message}`, 'error');
-          isSaving = false;
-          return;
-        }
+        const usedPieces = await apiPost('/used-piece-codes', {
+          variantCodes: mappedVariants.map(v => v.variant_code),
+          variantIds: mappedVariants.map(v => v.id)
+        });
         const usedCodes = new Set(usedPieces.codes);
         const usedPieceIds = new Set(usedPieces.pieceIds);
         formBoxes.forEach(b => {
@@ -5062,26 +5148,21 @@
         is_non_footwear: isNonFootwear
       };
 
-      try {
-        const res = await apiPost('/save-product', payload);
-        applyWriteResult(res);
-      } catch (err) {
-        // The whole save was rolled back: do not report success or change anything on screen
-        console.error('save-product failed:', err);
-        showToast(`Product NOT saved — database error: ${err.message}`, 'error');
-        isSaving = false;
-        return;
-      }
+      const res = await apiPost('/save-product', payload);
+      // A search or category filter left on would hide the product that was just added
+      if (!id) clearProductFilters();
+      applyWriteResult(res);
 
       closeModal('productFormModal');
       formVariantCodes = null;
       formBundle = { variants: [], pieces: [] };
-      updateDashboard();
-      renderProducts();
-      renderInventory();
-      renderQuickCatalog();
       showToast(id ? 'Product updated successfully' : 'Product & inventory pieces created successfully', 'success');
-      isSaving = false;
+    }
+
+    function clearProductFilters() {
+      document.getElementById('prodSearchInput').value = '';
+      activeProductCategory = '';
+      document.querySelectorAll('#productCategoryPills .filter-pill').forEach((p, i) => p.classList.toggle('active', i === 0));
     }
 
     async function deleteProductAction(productId) {
@@ -5100,10 +5181,6 @@
         return;
       }
 
-      updateDashboard();
-      renderProducts();
-      renderInventory();
-      renderQuickCatalog();
       showToast(`Deleted ${p.name}`, 'info');
     }
 
@@ -5125,14 +5202,14 @@
         return;
       }
 
-      updateDashboard();
-      renderProducts();
-      renderInventory();
-      renderQuickCatalog();
       showToast(`Deleted inventory piece ${pi.piece_code}`, 'info');
     }
 
-    async function openProductDetailModal(pId) {
+    let detailProductId = null;
+
+    // With refresh, updates the window already open on this product, and closes it if the product is gone
+    async function openProductDetailModal(pId, refresh = false) {
+      detailProductId = pId;
       let bundle;
       try {
         bundle = await api('/product-bundle?' + queryString({ id: pId }));
@@ -5140,9 +5217,14 @@
         showToast('Could not open this product: ' + err.message, 'error');
         return;
       }
+      const modal = document.getElementById('productDetailModal');
+      if (detailProductId !== pId || (refresh && !modal.classList.contains('active'))) return;
       mergeStock(bundle);
       const p = bundle.products[0];
-      if (!p) return;
+      if (!p) {
+        closeModal('productDetailModal');
+        return;
+      }
       const pVars = bundle.variants;
       const boxIdsInStock = new Set(bundle.inventory_items.map(pi => pi.box_id));
       const prodBoxes = boxes.filter(b => boxIdsInStock.has(b.id));
@@ -5205,7 +5287,7 @@
         ${boxCards || '<div class="muted">No physical boxes assigned.</div>'}
       `;
 
-      document.getElementById('productDetailModal').classList.add('active');
+      modal.classList.add('active');
     }
 
     // ============================================================
@@ -5236,18 +5318,7 @@
       document.getElementById('invLowStockVariants').textContent = data.counts.lowVariants;
       document.getElementById('invSoldPairs').textContent = data.counts.sold;
 
-      // Populate Category Filter
-      const defaultCategories = ['Sports', 'Sneakers', 'Loafers', 'Formal', 'Casual', 'Boots', 'Sandals', 'Slippers', 'Belts', 'Wallets', 'Socks', 'Shoe Shiners', 'Perfume'];
-      const catSelect = document.getElementById('invCatFilter');
-      if (catSelect && catSelect.options.length <= 1) {
-        const cats = Array.from(new Set([...defaultCategories, ...knownCategories])).sort();
-        cats.forEach(c => {
-          const opt = document.createElement('option');
-          opt.value = c;
-          opt.textContent = c;
-          catSelect.appendChild(opt);
-        });
-      }
+      populateCategoryFilter('invCatFilter', knownCategories);
 
       const list = listStates.inventory.items;
 
@@ -6418,7 +6489,6 @@
       setBillingScanMode(false);
       document.getElementById('overallDiscountInput').value = 0;
       renderBill();
-      renderQuickCatalog();
       focusScanner();
 
       // Print directly to configured receipt printer (RETSOL RTP-82UE) without printer selection or preview modal
@@ -7187,10 +7257,6 @@ ${bodyHtml}
       }
 
       closeModal('viewBillModal');
-      updateDashboard();
-      renderInventory();
-      renderSalesHistory('stay');
-      renderQuickCatalog();
       showToast(`Bill #${sale.bill_number} deleted and items returned to stock.`, 'info');
     }
 
@@ -7275,18 +7341,9 @@ ${bodyHtml}
 
     function renderReportsView() {
       const { products, sales } = reportData;
-      // 1. Populate Category Filter Dropdown if not populated
-      const defaultCategories = ['Sports', 'Sneakers', 'Loafers', 'Formal', 'Casual', 'Boots', 'Sandals', 'Slippers', 'Belts', 'Wallets', 'Socks', 'Shoe Shiners', 'Perfume'];
+      // 1. Populate Category Filter Dropdown
+      populateCategoryFilter('repCategoryFilter', products.map(p => p.category));
       const catSelect = document.getElementById('repCategoryFilter');
-      if (catSelect && catSelect.options.length <= 1) {
-        const cats = Array.from(new Set([...defaultCategories, ...products.map(p => p.category).filter(Boolean)])).sort();
-        cats.forEach(c => {
-          const opt = document.createElement('option');
-          opt.value = c;
-          opt.textContent = c;
-          catSelect.appendChild(opt);
-        });
-      }
       reportsCategoryFilter = catSelect ? catSelect.value : '';
 
       // 2. Filter sales by period & category
@@ -7768,6 +7825,9 @@ ${bodyHtml}
     // ============================================================
     // PHYSICAL BOXES MANAGEMENT & QUICK CREATOR
     // ============================================================
+    let boxesListToken = 0;
+    let boxDetailToken = 0;
+
     async function renderBoxesListView() {
       const container = document.getElementById('boxCardsList');
       const countEl = document.getElementById('boxListCount');
@@ -7780,12 +7840,14 @@ ${bodyHtml}
         return;
       }
 
+      const token = ++boxesListToken;
       let pairCounts = {};
       try {
         pairCounts = (await api('/boxes-summary')).counts;
       } catch (err) {
         console.warn('Box counts could not load:', err);
       }
+      if (token !== boxesListToken) return;
 
       container.innerHTML = boxes.map(b => {
         const pairsCount = pairCounts[b.id] || 0;
@@ -7835,6 +7897,7 @@ ${bodyHtml}
 
       try {
         const res = await apiPost('/create-box', boxObj);
+        selectedBoxIdForInspection = boxObj.id;
         applyWriteResult(res);
       } catch (err) {
         showToast(`Box NOT created: ${err.message}`, 'error');
@@ -7842,10 +7905,6 @@ ${bodyHtml}
       }
 
       closeModal('createBoxModal');
-      selectedBoxIdForInspection = boxObj.id;
-      renderBoxesListView();
-      populateBoxSelect();
-      renderBoxBarcodeView();
       showToast(`Created ${boxObj.box_number}`, 'success');
     }
 
@@ -7856,6 +7915,7 @@ ${bodyHtml}
       const b = boxes.find(x => x.id === targetBoxId);
       if (!b) return;
 
+      const token = ++boxDetailToken;
       let boxData;
       try {
         boxData = await api('/box-contents?' + queryString({ id: b.id }));
@@ -7863,6 +7923,7 @@ ${bodyHtml}
         showToast('Could not load this box: ' + err.message, 'error');
         return;
       }
+      if (token !== boxDetailToken) return;
       const counts = {};
       boxData.inventory_items.forEach(pi => {
         counts[pi.variant_id] = (counts[pi.variant_id] || 0) + 1;
@@ -7979,6 +8040,7 @@ ${bodyHtml}
 
     let labelFilteredIds = [];
     let labelFiltersCache = null;
+    let labelsToken = 0;
 
     function updateLabelSelectionCount() {
       const pId = (document.getElementById('lblFilterProduct') || {}).value || '';
@@ -8004,6 +8066,8 @@ ${bodyHtml}
       const container = document.getElementById('pieceLabelsGridContainer');
       if (!container || !isPageActive('barcode_labels')) return;
 
+      // A slower, older run must not finish last and put back what has since changed
+      const token = append ? labelsToken : ++labelsToken;
       await populateLabelFilterDropdowns();
 
       const st = listStates.labels;
@@ -8014,6 +8078,7 @@ ${bodyHtml}
         container.innerHTML = `<div style="padding:28px; text-align:center;" class="muted">Could not load labels: ${err.message}</div>`;
         return;
       }
+      if (token !== labelsToken) return;
       labelFilteredIds = idList;
       const isFilterActive = updateLabelSelectionCount();
 
@@ -8111,13 +8176,19 @@ ${bodyHtml}
       const bSel = document.getElementById('lblFilterBox');
       if (!pSel || !vSel || !bSel) return;
 
+      let filters = labelFiltersCache;
+      if (!filters) {
+        const loadedFor = dataChange;
+        filters = await api('/label-filters');
+        if (loadedFor === dataChange) labelFiltersCache = filters;
+      }
+      const { products: productList, variantCodes, sizes: sizeList } = filters;
+
+      // Read after the wait, so a choice made meanwhile is kept
       const curP = pSel.value;
       const curV = vSel.value;
       const curS = sSel ? sSel.value : '';
       const curB = bSel.value;
-
-      if (!labelFiltersCache) labelFiltersCache = await api('/label-filters');
-      const { products: productList, variantCodes, sizes: sizeList } = labelFiltersCache;
 
       pSel.innerHTML = '<option value="">All Products</option>' + productList.map(p => `<option value="${p.id}" ${p.id === curP ? 'selected' : ''}>${p.name}</option>`).join('');
       vSel.innerHTML = '<option value="">All Variants</option>' + variantCodes.map(c => `<option value="${c}" ${c === curV ? 'selected' : ''}>${c}</option>`).join('');
@@ -8983,30 +9054,30 @@ ${pagesHtml}
     }
 
     async function saveSettingsAction() {
-      settings.storeName = document.getElementById('setStoreName').value.trim() || 'Maulana Shoes';
-      settings.storeAddress = document.getElementById('setAddress').value.trim();
-      settings.phone = document.getElementById('setPhone').value.trim();
-      settings.whatsapp = document.getElementById('setWhatsApp').value.trim();
-      settings.receiptFooter = document.getElementById('setFooterNote').value.trim();
-      settings.gstNumber = document.getElementById('setGstNumber').value.trim();
-      settings.warrantyTerms = document.getElementById('setWarrantyTerms').value.trim();
-      settings.receiptWidth = document.getElementById('setReceiptWidth').value;
-      settings.defaultLowStock = Number(document.getElementById('setDefaultLowStock').value || 5);
+      // The settings in use change only once the database has them
+      const next = { ...settings };
+      next.storeName = document.getElementById('setStoreName').value.trim() || 'Maulana Shoes';
+      next.storeAddress = document.getElementById('setAddress').value.trim();
+      next.phone = document.getElementById('setPhone').value.trim();
+      next.whatsapp = document.getElementById('setWhatsApp').value.trim();
+      next.receiptFooter = document.getElementById('setFooterNote').value.trim();
+      next.gstNumber = document.getElementById('setGstNumber').value.trim();
+      next.warrantyTerms = document.getElementById('setWarrantyTerms').value.trim();
+      next.receiptWidth = document.getElementById('setReceiptWidth').value;
+      next.defaultLowStock = Number(document.getElementById('setDefaultLowStock').value || 5);
 
       const thermalInput = document.getElementById('setThermalPrinterName');
-      if (thermalInput) settings.thermalPrinterName = thermalInput.value.trim() || 'TSC TL240';
+      if (thermalInput) next.thermalPrinterName = thermalInput.value.trim() || 'TSC TL240';
       const receiptInput = document.getElementById('setReceiptPrinterName');
-      if (receiptInput) settings.receiptPrinterName = receiptInput.value.trim() || 'RETSOL RTP82';
+      if (receiptInput) next.receiptPrinterName = receiptInput.value.trim() || 'RETSOL RTP82';
       const printModeSelect = document.getElementById('setBarcodePrintMode');
-      if (printModeSelect) settings.barcodePrintMode = printModeSelect.value || 'thermal';
+      if (printModeSelect) next.barcodePrintMode = printModeSelect.value || 'thermal';
 
-      settings.enableTax = document.getElementById('setEnableTax').checked;
-      settings.taxPercent = Number(document.getElementById('setTaxPercent').value || 5);
-
-      applySettingsToUI();
+      next.enableTax = document.getElementById('setEnableTax').checked;
+      next.taxPercent = Number(document.getElementById('setTaxPercent').value || 5);
 
       try {
-        const res = await apiPost('/settings', settings);
+        const res = await apiPost('/settings', next);
         applyWriteResult(res);
       } catch (err) {
         showToast(`Settings NOT saved: ${err.message}`, 'error');
@@ -9062,12 +9133,7 @@ ${pagesHtml}
           // One verified transaction on the database side, after a safety backup of the current data
           const res = await apiPost('/import-backup', imported);
           applyWriteResult(res);
-
-          applySettingsToUI();
-          updateDashboard();
-          renderProducts();
-          renderInventory();
-          renderQuickCatalog();
+          populateSettingsForm();
           renderBill();
           showToast('Backup restored successfully!', 'success');
         } catch (err) {

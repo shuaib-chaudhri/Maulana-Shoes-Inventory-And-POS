@@ -1,4 +1,5 @@
 const db = require('./db.cjs');
+const changeFeed = require('./changeFeed.cjs');
 
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -20,6 +21,7 @@ function parseJsonBody(req) {
 function sendJson(res, statusCode, data) {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -78,6 +80,8 @@ function apiMiddleware(req, res, next) {
     }
     return true;
   };
+
+  if (url === '/api/pos/changes' && req.method === 'GET') return changeFeed.subscribe(req, res);
 
   // Reads
   if (get('/api/pos/bootstrap', () => db.getAppBootstrap())) return undefined;
