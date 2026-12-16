@@ -3251,6 +3251,26 @@
     </div>
   </div>
 
+  <!-- IN-APP CONFIRMATION DIALOG
+       Used instead of the native window.confirm(): in Electron on Windows a native dialog leaves the
+       window without keyboard focus after it closes, so inputs opened right after it cannot be typed into. -->
+  <div id="appConfirmModal" class="modal-backdrop" style="z-index: 2000;" role="dialog" aria-modal="true"
+    aria-labelledby="appConfirmTitle">
+    <div class="modal-content" style="max-width: 420px;">
+      <div class="modal-header">
+        <h3 id="appConfirmTitle"><span class="material-symbols-outlined" style="color:var(--primary)">help</span>
+          <span id="appConfirmTitleText">Please Confirm</span></h3>
+      </div>
+      <div class="modal-body">
+        <p id="appConfirmMessage" style="margin:0; font-size:14px; font-weight:600; white-space:pre-line;"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="appConfirmCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="appConfirmOkBtn" class="btn primary" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 2. PRODUCT DETAILS MODAL -->
   <div id="productDetailModal" class="modal-backdrop">
     <div class="modal-content">
@@ -4209,6 +4229,52 @@
     function closeModal(modalId) {
       const modal = document.getElementById(modalId);
       if (modal) modal.classList.remove('active');
+    }
+
+    // In-app replacement for window.confirm(). Resolves true for OK, false for Cancel / Escape.
+    // The native confirm() blocks the renderer and, in Electron on Windows, leaves the window without
+    // keyboard focus once it closes: the next input (manual item modal, scanner box) cannot be typed into
+    // and the POS appears frozen until it is restarted.
+    let appConfirmResolve = null;
+    function showAppConfirm(message, { title = 'Please Confirm', okText = 'OK', cancelText = 'Cancel' } = {}) {
+      const modal = document.getElementById('appConfirmModal');
+      if (!modal) return Promise.resolve(false);
+
+      // A dialog that is still open is answered "Cancel" before the new one takes its place
+      if (appConfirmResolve) appConfirmResolve(false);
+
+      document.getElementById('appConfirmTitleText').textContent = title;
+      document.getElementById('appConfirmMessage').textContent = message;
+      const okBtn = document.getElementById('appConfirmOkBtn');
+      const cancelBtn = document.getElementById('appConfirmCancelBtn');
+      okBtn.textContent = okText;
+      cancelBtn.textContent = cancelText;
+
+      return new Promise(resolve => {
+        const finish = (result) => {
+          if (appConfirmResolve !== finish) return;
+          appConfirmResolve = null;
+          okBtn.onclick = null;
+          cancelBtn.onclick = null;
+          window.removeEventListener('keydown', onKey, true);
+          modal.classList.remove('active');
+          resolve(result);
+        };
+        // Capture phase: Escape must answer this dialog, not reach the global handler that closes every modal
+        const onKey = (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(false);
+          }
+        };
+        appConfirmResolve = finish;
+        okBtn.onclick = () => finish(true);
+        cancelBtn.onclick = () => finish(false);
+        window.addEventListener('keydown', onKey, true);
+        modal.classList.add('active');
+        okBtn.focus();
+      });
     }
 
     // ============================================================
@@ -6033,12 +6099,18 @@
       restoreScanText(rawText);
     }
 
-    function openManualBillModal(isFresh = false) {
+    async function openManualBillModal(isFresh = false) {
       if (isFresh) {
         if (currentBill.length > 0) {
-          if (!confirm('Start a fresh bill? This will clear items currently on the bill.')) {
+          const ok = await showAppConfirm('Start a fresh bill? This will clear items currently on the bill.', {
+            title: 'Start Fresh Bill'
+          });
+          if (!ok) {
+            // Cancel: the current bill and its totals are left untouched
+            focusScanner();
             return;
           }
+          // Only the in-memory bill is reset: no stock, product, customer or settings data is written here
           currentBill = [];
           setBillingScanMode(false);
           document.getElementById('overallDiscountInput').value = 0;
@@ -6209,9 +6281,12 @@
       }
     }
 
-    function clearCurrentBill() {
+    async function clearCurrentBill() {
       if (!currentBill.length) return;
-      if (confirm('Are you sure you want to clear all items in the current bill?')) {
+      const ok = await showAppConfirm('Are you sure you want to clear all items in the current bill?', {
+        title: 'Clear Bill'
+      });
+      if (ok) {
         currentBill = [];
         setBillingScanMode(false);
         document.getElementById('overallDiscountInput').value = 0;
